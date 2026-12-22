@@ -77,7 +77,8 @@ def _ids_by_source(data_dir, source):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import anchor_memory
     ids = []
-    for coll in anchor_memory.vector_collections(chromadb.PersistentClient(path=os.path.join(data_dir, "chroma"))):
+    for coll in anchor_memory.vector_collections(chromadb.PersistentClient(path=os.path.join(data_dir, "chroma")),
+                                                 also=anchor_memory.collection_name_for(os.getenv("ANCHOR_EMBEDDING_MODEL", ""))):
         ids += [i for i in (coll.get(where={"source": source}, include=[]).get("ids") or []) if i not in ids]
     return ids
 
@@ -416,14 +417,20 @@ def cmd_reembed(conn, args, data_dir):
         name=name, metadata={"hnsw:space": "cosine", "embedding_model": anchor_memory.normalize_model_name(model)})
     rows = {r["memory_id"]: r for r in conn.execute("SELECT memory_id, text, timestamp, tag FROM memories").fetchall()}
     have = {}
-    got = target.get(include=["documents"])
-    for i_, d in zip(got.get("ids") or [], got.get("documents") or []):
+    got = target.get(include=["documents", "metadatas"])
+    have_meta = {}
+    for i_, d, md in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
         have[i_] = d
+        have_meta[i_] = md or {}
     todo = [mid for mid, r in rows.items() if have.get(mid) != (r["text"] or "")]
+    stale_meta = [mid for mid, r in rows.items() if mid in have and mid not in todo and
+                  ((have_meta[mid].get("tag") or "") != (r["tag"] or "general")
+                   or (have_meta[mid].get("timestamp") or "") != (r["timestamp"] or ""))]
     gone = [mid for mid in have if mid not in rows]
     print(f"model {model} → collection {name}: {len(rows)} memories; {len(todo)} to embed "
-          f"({sum(1 for m in todo if m in have)} changed), {len(gone)} vectors without a memory")
-    if not (todo or gone):
+          f"({sum(1 for m in todo if m in have)} changed), {len(stale_meta)} tag/time to refresh, "
+          f"{len(gone)} vectors without a memory")
+    if not (todo or gone or stale_meta):
         return
     if not args.yes:
         print("dry run — add --yes to apply")
@@ -431,12 +438,16 @@ def cmd_reembed(conn, args, data_dir):
     if gone:
         for k in range(0, len(gone), 400):
             target.delete(ids=gone[k:k + 400])
+    for k in range(0, len(stale_meta), 400):   # metadata only, no re-embedding
+        ids = stale_meta[k:k + 400]
+        target.update(ids=ids, metadatas=[{**have_meta[m], "tag": rows[m]["tag"] or "general",
+                                           "timestamp": rows[m]["timestamp"] or ""} for m in ids])
     if not todo:
         print("done.")
         return
     from sentence_transformers import SentenceTransformer
     emb = SentenceTransformer(model)
-    others = [c for c in anchor_memory.vector_collections(client) if c.name != name]
+    others = [c for c in anchor_memory.vector_collections(client, also="memories") if c.name != name]
     for k in range(0, len(todo), 64):
         ids = todo[k:k + 64]
         old = {}

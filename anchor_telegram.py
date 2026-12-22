@@ -118,6 +118,48 @@ def _state(db_path: str) -> dict:
 # holds this lock, and each save uses its own temp file (a shared "state.json.tmp" could be replaced
 # under another writer).
 _STATE_LOCK = threading.RLock()
+_LOCK_DEPTH = threading.local()
+
+
+class _locked:
+    """Thread lock + file lock around a read-modify-write of state.json. The poller and the MCP server's
+    send_telegram are separate processes that both rewrite the file, so a thread lock alone is not enough.
+    Re-entrant within a thread (window_id runs inside record inside send)."""
+
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+
+    def __enter__(self):
+        _STATE_LOCK.acquire()
+        depth = getattr(_LOCK_DEPTH, "n", 0)
+        if depth == 0:
+            os.makedirs(tg_dir(self.db_path), exist_ok=True)
+            self.f = open(os.path.join(tg_dir(self.db_path), "state.lock"), "a+")
+            try:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+            except ImportError:                      # Windows
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
+            _LOCK_DEPTH.f = self.f
+        _LOCK_DEPTH.n = depth + 1
+        return self
+
+    def __exit__(self, *exc):
+        _LOCK_DEPTH.n -= 1
+        if _LOCK_DEPTH.n == 0:
+            f = _LOCK_DEPTH.f
+            try:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except ImportError:
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            f.close()
+        _STATE_LOCK.release()
+        return False
 
 
 def _save_state(db_path: str, st: dict) -> None:
@@ -131,7 +173,7 @@ def _save_state(db_path: str, st: dict) -> None:
 
 def window_id(db_path: str, now: datetime = None, force_new: bool = False) -> str:
     now = now or datetime.now()
-    with _STATE_LOCK:
+    with _locked(db_path):
         st = _state(db_path)
         last = st.get("last_activity")
         stale = bool(last) and (now - datetime.fromisoformat(last)) > timedelta(hours=NEW_WINDOW_HOURS)
@@ -188,7 +230,7 @@ def window_messages(db_path: str, win: str) -> list:
 # ── the mouth ─────────────────────────────────────────────────────────────────
 
 def _fuse_ok(db_path: str, now: datetime) -> bool:
-    with _STATE_LOCK:
+    with _locked(db_path):
         st = _state(db_path)
         cut = (now - timedelta(hours=1)).isoformat(timespec="seconds")
         recent = [t for t in st.get("mouth_sent", []) if t >= cut]
@@ -274,7 +316,7 @@ def announce_drafts(db_path: str, call=api) -> int:
             seen[str(d["id"])] = key
             n += 1
     if n:
-        with _STATE_LOCK:
+        with _locked(db_path):
             st = _state(db_path); st.setdefault("drafts_announced", {}).update(seen); _save_state(db_path, st)
     return n
 
@@ -292,7 +334,7 @@ def on_callback(db_path: str, cq: dict, call=api, mail_send=None) -> str:
     elif m.group(1) == "send" and not m.group(3):
         # v1.34: a button from before versions. Forget that this draft was announced, so the next
         # announce sends it again with a versioned button (and a working Discard).
-        with _STATE_LOCK:
+        with _locked(db_path):
             st = _state(db_path)
             st.get("drafts_announced", {}).pop(m.group(2), None)
             _save_state(db_path, st)
@@ -371,7 +413,7 @@ class Bridge:
             self._machine("new window. Memory carries on; only the verbatim lines start fresh.")
             return "new window"
         if cmd == "/outbox":
-            with _STATE_LOCK:
+            with _locked(self.db_path):
                 st = _state(self.db_path); st["drafts_announced"] = {}; _save_state(self.db_path, st)
             n = announce_drafts(self.db_path, self.call)
             if not n:
@@ -454,7 +496,7 @@ def poll(db_path: str, call=api, once: bool = False) -> None:
                      allowed_updates=["message", "callback_query"])
             for u in r.get("result", []):
                 offset = u["update_id"] + 1
-                with _STATE_LOCK:   # before handling: a crash must not replay a Send
+                with _locked(db_path):   # before handling: a crash must not replay a Send
                     st = _state(db_path); st["offset"] = offset; _save_state(db_path, st)
                 try:
                     print(f"[telegram] update {u['update_id']}: {br.on_update(u)}", flush=True)

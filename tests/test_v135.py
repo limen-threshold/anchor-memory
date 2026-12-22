@@ -66,16 +66,37 @@ class ReadLink(unittest.TestCase):
     def test_html_to_text_drops_scripts(self):
         self.assertEqual(rl.html_to_text("<p>Hi&amp;bye</p><script>evil()</script>"), "Hi&bye")
 
-    def test_hostile_html_is_linear(self):
-        t = time.time()
-        rl.html_to_text("<script>" * 40000)
-        rl.html_to_text("<" * 320000)
-        self.assertLess(time.time() - t, 5)
+    def test_slow_or_stalling_pages_are_given_up_by_the_child_timeout(self):
+        import http.server, socketserver
+        class Drip(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                for _ in range(60):
+                    self.wfile.write(b"a"); self.wfile.flush(); time.sleep(0.5)
+            def log_message(self, *a):
+                pass
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Drip)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        os.environ.update({"ANCHOR_READLINK_ALLOW_PRIVATE": "1", "ANCHOR_READLINK_TIMEOUT": "3"})
+        try:
+            t = time.time()
+            r = rl.read(f"http://127.0.0.1:{srv.server_address[1]}/")
+            self.assertIn("gave up", r.get("error", "")); self.assertLess(time.time() - t, 10)
+        finally:
+            for k in ("ANCHOR_READLINK_ALLOW_PRIVATE", "ANCHOR_READLINK_TIMEOUT"):
+                os.environ.pop(k, None)
+            srv.shutdown()
 
     def test_address_rules(self):
         for a, ok in [("8.8.8.8", True), ("100.64.1.2", False), ("2002:7f00:1::1", False), ("::ffff:10.0.0.1", False),
-                      ("169.254.169.254", False), ("198.18.0.5", True), ("127.0.0.1", False)]:
+                      ("169.254.169.254", False), ("198.18.0.5", False), ("127.0.0.1", False),
+                      ("64:ff9b::a9fe:a9fe", False), ("::7f00:1", False), ("224.0.0.1", False)]:
             self.assertEqual(rl.ip_ok(a), ok, a)
+        os.environ["ANCHOR_READLINK_FAKE_IP"] = "1"
+        try:
+            self.assertTrue(rl.ip_ok("198.18.0.5"))                        # opt-in for fake-IP proxies
+        finally:
+            os.environ.pop("ANCHOR_READLINK_FAKE_IP", None)
 
     def test_connection_uses_the_checked_resolution(self):
         import socket
@@ -92,26 +113,31 @@ class ReadLink(unittest.TestCase):
         self.assertIn("not opened", rl.read("http://127.0.0.1:1/x").get("error", ""))
         self.assertIn("only http(s)", rl.read("file:///etc/passwd").get("error", ""))
 
-    def test_pdf_is_extracted_and_cached(self):
-        calls = {"n": 0}
-        real = rl._fetch
-
-        def fake(url, timeout=30):
-            calls["n"] += 1
-            return "application/pdf", _tiny_pdf("Machine Cognition"), "utf-8"
-        rl._fetch, rl._CACHE = fake, {}
+    def test_pdf_is_extracted_in_the_child(self):
         try:
-            try:
-                r = rl.read("https://example.org/p.pdf")
-            except Exception:
-                self.skipTest("no PDF extractor installed")
-            if r.get("error"):
-                self.skipTest(r["error"])
-            self.assertEqual(r["kind"], "pdf"); self.assertIn("Machine Cognition", r["text"])
-            rl.read("https://example.org/p.pdf", 0)
+            text = rl._pdf_text(_tiny_pdf("Machine Cognition"))
+        except RuntimeError as e:
+            self.skipTest(str(e))
+        self.assertIn("Machine Cognition", text)
+
+    def test_pages_are_cached(self):
+        calls = {"n": 0}
+        real = rl._run_child
+
+        def fake(url):
+            calls["n"] += 1
+            return {"kind": "pdf", "text": "y" * 20000}
+        rl._run_child, rl._CACHE = fake, {}
+        try:
+            self.assertIn("offset=8000", rl.read("https://example.org/p.pdf")["text"])
+            self.assertIn("characters 8000", rl.read("https://example.org/p.pdf", 8000)["text"])
             self.assertEqual(calls["n"], 1)
         finally:
-            rl._fetch, rl._CACHE = real, {}
+            rl._run_child, rl._CACHE = real, {}
+
+    def test_binary_and_office_types_are_refused(self):
+        self.assertIsNone(rl._TEXTY.match("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+        self.assertIsNotNone(rl._TEXTY.match("text/html"))
 
 
 class CorrectionNotes(unittest.TestCase):
@@ -209,6 +235,44 @@ class ReviewFixes135(unittest.TestCase):
             self.assertEqual(got["documents"][0], "edited text")
             self.assertEqual(got["metadatas"][0]["entity"], "s1")
 
+    def test_same_width_different_model_is_not_adopted(self):
+        class WideA(HashEmbedder):
+            def encode(self, text, *a, **k):
+                v = HashEmbedder.encode(self, text)
+                return np.concatenate([v, v], axis=-1)
+
+        class WideB(HashEmbedder):
+            def encode(self, text, *a, **k):
+                v = HashEmbedder.encode(self, (text or "") + "#")
+                return np.concatenate([v[::-1], v], axis=-1)
+        with tempfile.TemporaryDirectory() as d:
+            import chromadb
+            c = chromadb.PersistentClient(path=os.path.join(d, "chroma")).get_or_create_collection("memories", metadata={"hnsw:space": "cosine"})
+            c.upsert(ids=["a"], embeddings=[WideA().encode("hello there").tolist()], documents=["hello there"], metadatas=[{"memory_id": "a"}])
+            anchor_memory.SentenceTransformer = WideB
+            m = anchor_memory.AnchorMemory(d, embedding_model="other/128d")
+            self.assertNotEqual(m._collection_name, "memories")
+
+    def test_custom_collection_name_is_deleted_from_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["ANCHOR_VECTOR_COLLECTION"] = "myvecs"
+            try:
+                m = _mem(d)
+                m.store("a", "something")
+                m.delete("a")
+                self.assertEqual(m._collection.count(), 0)
+            finally:
+                os.environ.pop("ANCHOR_VECTOR_COLLECTION", None)
+
+    def test_state_lock_is_reentrant(self):
+        import anchor_telegram as tg
+        with tempfile.TemporaryDirectory() as d:
+            with tg._locked(d):
+                with tg._locked(d):
+                    tg.window_id(d)
+            with tg._locked(d):
+                pass
+
     def test_legacy_custom_model_keeps_its_collection(self):
         class Wide(HashEmbedder):
             def encode(self, text, *a, **k):
@@ -217,7 +281,7 @@ class ReviewFixes135(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             import chromadb
             c = chromadb.PersistentClient(path=os.path.join(d, "chroma")).get_or_create_collection("memories", metadata={"hnsw:space": "cosine"})
-            c.upsert(ids=["a"], embeddings=[Wide().encode("x").tolist()], documents=["x"], metadatas=[{"memory_id": "a"}])
+            c.upsert(ids=["a"], embeddings=[Wide().encode("hello there").tolist()], documents=["hello there"], metadatas=[{"memory_id": "a"}])
             anchor_memory.SentenceTransformer = Wide
             m = anchor_memory.AnchorMemory(d, embedding_model="my/custom-128d")
             self.assertEqual(m._collection_name, "memories")

@@ -174,21 +174,23 @@ def collection_name_for(model: str) -> str:
     return f"memories__{slug}_{hashlib.sha1(model.encode('utf-8')).hexdigest()[:6]}"
 
 
-def vector_collections(client) -> list:
-    """v1.35: every Anchor vector collection in this store (one per embedder ever used)."""
+def vector_collections(client, also: str = None) -> list:
+    """v1.35: every Anchor vector collection in this store (one per embedder ever used), plus the
+    collection named by ANCHOR_VECTOR_COLLECTION / ``also`` when that is a custom name."""
+    wanted = {n for n in (also, os.getenv("ANCHOR_VECTOR_COLLECTION", "").strip()) if n}
     out = []
     for c in client.list_collections():
         name = c if isinstance(c, str) else getattr(c, "name", "")
-        if name == "memories" or name.startswith("memories__"):
+        if name == "memories" or name.startswith("memories__") or name in wanted:
             out.append(client.get_collection(name))
     return out
 
 
-def delete_vectors(client, ids: list) -> None:
+def delete_vectors(client, ids: list, also: str = None) -> None:
     """v1.35: a deleted memory leaves no vector in ANY embedder's collection — otherwise switching
     models would bring it back."""
     ids = list(ids or [])
-    for coll in vector_collections(client):
+    for coll in vector_collections(client, also):
         for i in range(0, len(ids), 400):
             coll.delete(ids=ids[i:i + 400])
 
@@ -491,7 +493,9 @@ class AnchorMemory:
 
     def _adopt_legacy(self, name: str, model: str) -> str:
         """Before v1.35 every model wrote to "memories". A store built with a custom model keeps using
-        that collection when its vectors have this model's dimension and not the default's (384)."""
+        that collection — but only when its stored vectors ARE this model's: a few stored documents are
+        re-embedded now and must match their stored vectors (cosine > 0.99). Width alone would mix two
+        different models of the same size."""
         if name == "memories" or os.getenv("ANCHOR_VECTOR_COLLECTION", "").strip():
             return name
         try:
@@ -501,16 +505,24 @@ class AnchorMemory:
             legacy = self._client.get_collection("memories")
             if (legacy.metadata or {}).get("embedding_model") or legacy.count() == 0:
                 return name
-            got = legacy.get(limit=1, include=["embeddings"])
-            dim = len(got["embeddings"][0]) if got.get("embeddings") is not None and len(got["embeddings"]) else 0
-            mine = len(self._embedder.encode("x"))
-            if dim and dim == mine and dim != 384:
-                print(f"[AnchorMemory] using the existing 'memories' collection (built with a {dim}-d model before v1.35)",
-                      file=sys.stderr)
-                return "memories"
+            got = legacy.get(limit=3, include=["embeddings", "documents"])
+            embs, docs = got.get("embeddings"), got.get("documents") or []
+            if embs is None or not len(docs):
+                return name
+            import numpy as _np
+            for e, d in zip(embs, docs):
+                a = _np.asarray(e, dtype=float)
+                b = _np.asarray(self._embedder.encode(d or ""), dtype=float)
+                if a.shape != b.shape:
+                    return name
+                cos = float(a @ b / ((_np.linalg.norm(a) * _np.linalg.norm(b)) or 1e-9))
+                if cos < 0.99:
+                    return name
+            print("[AnchorMemory] using the existing 'memories' collection: its vectors were made by this model",
+                  file=sys.stderr)
+            return "memories"
         except Exception:
-            pass
-        return name
+            return name
 
     def _entities_for(self, ids: list) -> dict:
         try:
@@ -562,6 +574,8 @@ class AnchorMemory:
                     # the wrong one and cited it. Pure rephrasings still merge.
                     old = docs[i] if i < len(docs) else ""
                     if old and literal_conflict(text, old):
+                        continue
+                    if not self.db.get(nid):   # v1.35: an orphan vector (memory deleted elsewhere) is not a survivor
                         continue
                     return nid
         except Exception:
@@ -1089,6 +1103,8 @@ class AnchorMemory:
                     matched_ids.add(meta.get("memory_id", ""))
 
         matched_ids.discard("")
+        if matched_ids:   # v1.35: no edges to memories that are gone from SQLite
+            matched_ids &= set(self.db.get_many(list(matched_ids)))
         matched_list = list(matched_ids)
 
         # Step 3: Hebbian update — all matched memories co-occurred
@@ -1119,7 +1135,7 @@ class AnchorMemory:
         try:
             if memory_id not in self.db.archive_rows([memory_id], reason):
                 return False
-            delete_vectors(self._client, [memory_id])   # v1.35: every embedder's collection
+            delete_vectors(self._client, [memory_id], also=self._collection_name)   # v1.35: every embedder's collection
             return bool(self.db.delete(memory_id, reason, archived=True))
         except Exception:
             return False
@@ -1136,7 +1152,7 @@ class AnchorMemory:
         ids = self.db.archive_rows(self.db.short_expired_ids(days), reason=f"decay_short>{days}d")
         if not ids:
             return 0
-        delete_vectors(self._client, ids)   # v1.35: every embedder's collection
+        delete_vectors(self._client, ids, also=self._collection_name)   # v1.35: every embedder's collection
         return self.db.decay_short(days, ids=ids, archived=True)
 
     def merge_memories(self, survivor_id: str, duplicate_id: str) -> dict:
