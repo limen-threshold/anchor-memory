@@ -85,7 +85,8 @@ class Telegram(unittest.TestCase):
             self.assertEqual(tg.announce_drafts(d, api), 1)
             m, p = api.calls[0]
             self.assertIn("It rose.", p["text"]); self.assertIn("Mira", p["text"]); self.assertTrue(p["text"].startswith("[machine]"))
-            self.assertEqual(p["reply_markup"]["inline_keyboard"][0][0]["callback_data"], f"mail:send:{did}")
+            old_button = p["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(old_button.startswith(f"mail:send:{did}:"))                     # v1.34: carries the draft version
             self.assertEqual(tg.announce_drafts(d, api), 0)                                   # not again
             co.write_reply(d, 1, "It rose. Barely.")
             import time; time.sleep(1.1); co.write_reply(d, 1, "It rose. Barely. Proud anyway.")
@@ -95,7 +96,10 @@ class Telegram(unittest.TestCase):
             br = tg.Bridge(d, api, mail_send=sender)
             stranger = {"callback_query": {"id": "c0", "data": f"mail:send:{did}", "from": {"id": 999}, "message": {"chat": {"id": 999}, "message_id": 5}}}
             self.assertIn("ignored", br.on_update(stranger)); self.assertEqual(smtp.sent, [])
-            press = {"callback_query": {"id": "c1", "data": f"mail:send:{did}", "from": {"id": 777}, "message": {"chat": {"id": 777}, "message_id": 5}}}
+            stale = {"callback_query": {"id": "c0b", "data": old_button, "from": {"id": 777}, "message": {"chat": {"id": 777}, "message_id": 4}}}
+            self.assertIn("changed", br.on_update(stale)); self.assertEqual(smtp.sent, [])   # v1.34: old message's button cannot send the rewrite
+            new_button = [p_ for _, p_ in api.calls if p_.get("reply_markup", {}).get("inline_keyboard")][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            press = {"callback_query": {"id": "c1", "data": new_button, "from": {"id": 777}, "message": {"chat": {"id": 777}, "message_id": 5}}}
             self.assertEqual(br.on_update(press), "sent to mira@example.org"); self.assertEqual(len(smtp.sent), 1)
             self.assertIn("Proud anyway", smtp.sent[0].get_content())
             self.assertIn("not sent", br.on_update(press)); self.assertEqual(len(smtp.sent), 1)   # a second press sends nothing

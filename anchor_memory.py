@@ -202,6 +202,27 @@ class AnchorMemory:
         # match 0.20 — ahead of every vector hit), which the LongMemEval-S replay showed costs
         # 30 of 500 questions net. Any value in 0.90–1.25 scored the same there (plateau).
         self.keyword_score_base = 0.95
+        # v1.34 — the keyword lane weighs words by rarity and earns the same boosts as the vector
+        # lane. Before, every matched word counted the same (so 她/制作人 counted like 桌面), common
+        # words were never dropped, and only vector hits got citation/emotion/recency boosts — a
+        # weak meaning match that had been cited a few times outranked a row containing every word
+        # of the query (replayed on a 5.4k store: 8 rows containing 整理桌面 all ranked 15th or lower).
+        #   keyword_common_ratio  a word found in more than this share of memories is dropped
+        #                         (unless every word is that common)
+        #   keyword_span          how far a full match moves the score below keyword_score_base
+        #   keyword_rarity_ref    summed rarity (ln N/df) at which a match counts in full; a lone
+        #                         common word scores proportionally weaker
+        #   keyword_adjacent_bonus  per pair of query words found side by side in the text (max 2)
+        self.keyword_common_ratio = 0.4
+        self.keyword_span = 0.55   # LongMemEval-S R@5-all: 0.45→436, 0.55→434, 0.65→436 (bare embedder 433); a 5.4k CJK store needs ≥0.55
+        self.keyword_rarity_ref = 3.0
+        self.keyword_adjacent_bonus = 0.05
+        # v1.34 — citation boost = min(usage_count · step, cap). Every automatic recall cites what
+        # it returns, so whatever was recalled once tends to be recalled again; the cap bounds how
+        # far that loop can lift a row. Was 0.15 (reached at 8 citations): on a 5.4k store 61 rows sat
+        # at the cap and outranked rows containing every word of the query. Now 0.05.
+        self.citation_boost_step = 0.02
+        self.citation_boost_cap = 0.05
         self.capture_candidates = False
         self._last_candidates = None
         # v1.24 — optional reranker hook (off unless set). reranker(query, [text, …]) → [score, …]
@@ -243,6 +264,13 @@ class AnchorMemory:
     def count(self) -> int:
         """Total memory count."""
         return self._collection.count()
+
+    def _boosts(self, stat: tuple, timestamp: str) -> tuple:
+        """(citation, emotion, recency) boosts for one row; stat = (usage_count, emotion_score).
+        v1.34: one helper for both lanes, so a literal hit and a meaning hit are lifted alike."""
+        _uc, _es = stat
+        citation = min(_uc * self.citation_boost_step, self.citation_boost_cap)
+        return citation, _es * 0.1, self._recency_boost(timestamp)
 
     def _recency_boost(self, timestamp: str) -> float:
         """recency_weight · 0.5^(age_days / recency_halflife_days).
@@ -556,7 +584,7 @@ class AnchorMemory:
     def search(self, query: str, n_results: int = 5, tag: str = None,
                associate: bool = True, hebbian: bool = True,
                no_cite: bool = False, include_context: bool = False,
-               debug: bool = False, exclude_tags: tuple = ()) -> list:
+               debug: bool = False, exclude_tags: tuple = (), _keep_lane: bool = False) -> list:
         """Search memories with optional associative recall and Hebbian learning.
 
         Args:
@@ -610,10 +638,7 @@ class AnchorMemory:
         for doc, meta, dist in hits:
             mid = meta.get("memory_id", "unknown")
             ts = meta.get("timestamp", "")
-            _uc, _es = stats.get(mid, (0, 0.5))
-            citation_boost = min(_uc * 0.02, 0.15)
-            emotion_boost = _es * 0.1
-            recency_boost = self._recency_boost(ts)
+            citation_boost, emotion_boost, recency_boost = self._boosts(stats.get(mid, (0, 0.5)), ts)
             boost = citation_boost + emotion_boost + recency_boost
             candidates.append({
                 "memory_id": mid,
@@ -638,10 +663,12 @@ class AnchorMemory:
         # Associative recall: follow graph edges
         if associate:
             extra = []
+            _known = {x["memory_id"] for x in candidates}
             for c in candidates[:n_results]:
                 neighbors = self.db.get_neighbors(c["memory_id"], min_weight=1.5, limit=2)
                 for nb in neighbors:
-                    if nb["memory_id"] not in {x["memory_id"] for x in candidates + extra}:
+                    if nb["memory_id"] not in _known:
+                        _known.add(nb["memory_id"])
                         row = self.db.get(nb["memory_id"])
                         if row:
                             extra.append({
@@ -706,10 +733,14 @@ class AnchorMemory:
                 if c.get("_debug_associated_from"):
                     c["debug"]["associated_from"] = c["_debug_associated_from"]
                     c["debug"]["edge_weight"] = c.get("_debug_edge_weight")
-            # Strip internal fields (whether debug or not) — cleaner output
+            # Strip internal fields (whether debug or not) — cleaner output.
+            # v1.34: search_multi passes _keep_lane=True so its merged same-day re-cap can still see
+            # which lane a row came from (stripping it here made the keyword quota a no-op there).
             for k in ("_debug_raw_distance", "_debug_citation_boost",
                      "_debug_emotion_boost", "_debug_recency_boost", "_debug_source",
-                     "_debug_associated_from", "_debug_edge_weight"):
+                     "_debug_associated_from", "_debug_edge_weight", "_debug_keyword_matches"):
+                if k == "_debug_source" and _keep_lane:
+                    continue
                 c.pop(k, None)
             memories.append(c)
 
@@ -760,6 +791,7 @@ class AnchorMemory:
                 associate=associate, hebbian=False,
                 no_cite=True,  # cite once at the end against the merged set
                 include_context=include_context, exclude_tags=exclude_tags,
+                _keep_lane=True,
             )
             for r in results:
                 mid = r["memory_id"]
@@ -789,6 +821,8 @@ class AnchorMemory:
                     ledger[day] = ledger.get(day, 0) + 1
             ranked = kept
         ranked = ranked[:n_total]
+        for m in ranked:
+            m.pop("_debug_source", None)
 
         if hebbian and len(ranked) >= 2:
             top_ids = [c["memory_id"] for c in ranked]
@@ -797,53 +831,87 @@ class AnchorMemory:
                      for j in range(i + 1, len(top_ids))]
             self.db.connect_batch(pairs, weight=0.2)
 
-        if not no_cite:
-            for c in ranked:
-                self.db.cite(c["memory_id"])
+        if not no_cite and ranked:
+            self.db.cite_batch([c["memory_id"] for c in ranked])   # v1.34: one UPDATE (was one per row)
 
         return ranked
 
     def _keyword_fallback(self, query: str, n_results: int = 5, tag: str = None) -> list:
-        """SQLite LIKE lane for cross-language embedding misses.
+        """SQLite LIKE lane for what the embedder misses (literal names, cross-language, exact words).
 
-        v1.21: scored by how many query tokens a row actually contains, instead
-        of a flat 0.6 for anything that LIKE-matched any token. The flat score
-        plus ``LIMIT n`` meant that a question with one common token returned
-        the first N rows of the table in insertion order, each scoring 0.6 —
-        which outranks every vector hit with cosine distance above 0.6 (on the
-        LongMemEval benchmark that lane alone cost ~10 points of session recall).
-        Now: pull a wide pool, keep rows matching at least two tokens (or the
-        only token), score ``keyword_score_base - 0.45 * matched/total`` (base 0.95
-        since v1.23; 0.65 in v1.21) so a full literal match (0.50) sits behind strong
-        vector hits and ahead of weak ones, and a lone weak match (~0.8) does
-        not. Function words are dropped by the tokenizer (``keyword_stopwords``).
+        History: v1.21 scored by how many query tokens a row contains (was a flat 0.6 for any
+        match); v1.23 set the base to 0.95 so a full match lands at 0.50 (LongMemEval-S replay).
+
+        v1.34 — words are weighed by rarity, and the lane earns the same boosts as the vector lane:
+        - each concept group's document frequency is counted in one scan (``db.keyword_df``);
+          groups found in more than ``keyword_common_ratio`` of memories are dropped, unless that
+          would drop them all;
+        - rarity = ln((N+1)/(df+1)); coverage = rarity of the matched groups / rarity of all kept
+          groups; strength = coverage · min(1, matched rarity / ``keyword_rarity_ref``), so a lone
+          common word cannot pass for a full match;
+        - score = base − span·strength − adjacency − (citation + emotion + recency boosts), where
+          adjacency is ``keyword_adjacent_bonus`` per pair of consecutive query words found side
+          by side in the text (at most two pairs).
+        A row still needs two matched groups when the query kept two or more — except one very
+        rare word (rarity ≥ 5, i.e. in fewer than ~0.7 % of rows) may match alone.
         """
+        import math
         groups = self.db.keyword_groups(query)   # v1.27: [[surface, root?], ...] — a root hit counts as the group
         if not groups:
             return []
-        pool = self.db.keyword_search(query, limit=max(n_results * 8, 300), tag=tag)
-        need = 1 if len(groups) == 1 else 2
+        total, dfs = self.db.keyword_df(groups, tag=tag)
+        if total <= 0:
+            return []
+        kept = [(g, df) for g, df in zip(groups, dfs) if df > 0]
+        if not kept:
+            return []
+        uncommon = [(g, df) for g, df in kept if df <= self.keyword_common_ratio * total]
+        if uncommon:
+            kept = uncommon
+        rar = [math.log((total + 1) / (df + 1)) for _, df in kept]
+        rar_all = sum(rar) or 1e-9
+        kgroups = [g for g, _ in kept]
+        need = 1 if len(kgroups) == 1 else 2
+        pool = self.db.keyword_search(" ".join(g[0] for g in kgroups),
+                                      limit=max(n_results * 8, 300), tag=tag)
         out = []
         for r in pool:
             text = (r.get("text") or "").lower()
-            matched = sum(1 for g in groups if any(v.lower() in text for v in g))
-            if matched < need:
+            hit = [any(v.lower() in text for v in g) for g in kgroups]
+            matched = sum(hit)
+            if matched == 0:
                 continue
+            rar_hit = sum(x for x, h in zip(rar, hit) if h)
+            if matched < need and max(x for x, h in zip(rar, hit) if h) < 5.0:
+                continue
+            strength = (rar_hit / rar_all) * min(1.0, rar_hit / self.keyword_rarity_ref)
+            adj = 0
+            for a, b, ha, hb in zip(kgroups, kgroups[1:], hit, hit[1:]):
+                if ha and hb:
+                    sa, sb = a[0].lower(), b[0].lower()
+                    if (sa + sb) in text or (sa + " " + sb) in text:
+                        adj += 1
             out.append({
                 "memory_id": r["memory_id"],
                 "timestamp": r.get("timestamp", ""),
                 "tag": r.get("tag", "general"),
                 "entity": None,
                 "snippet": r.get("text", ""),
-                "score": self.keyword_score_base - 0.45 * (matched / len(groups)),   # v1.23: base 0.95 (was 0.65)
+                "score": (self.keyword_score_base - self.keyword_span * strength
+                          - self.keyword_adjacent_bonus * min(adj, 2)),
                 "_debug_raw_distance": None,
-                "_debug_citation_boost": 0.0,
-                "_debug_emotion_boost": 0.0,
                 "_debug_source": "keyword",
                 "_debug_keyword_matches": matched,
             })
         out.sort(key=lambda m: m["score"])
         out = out[:n_results * 3]
+        # Same boosts as the vector lane (v1.34), in one query.
+        stats = self.db.stats_for([m["memory_id"] for m in out])
+        for m in out:
+            c_b, e_b, r_b = self._boosts(stats.get(m["memory_id"], (0, 0.5)), m["timestamp"])
+            m["score"] -= c_b + e_b + r_b
+            m["_debug_citation_boost"], m["_debug_emotion_boost"], m["_debug_recency_boost"] = c_b, e_b, r_b
+        out.sort(key=lambda m: m["score"])
         # entity lives in the vector store's metadata (no SQLite column); fetch it
         # for the kept rows so the (day, entity) cap can see keyword hits too.
         try:

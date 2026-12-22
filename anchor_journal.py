@@ -54,6 +54,11 @@ def write(db_path: str, content: str, date: str = None, mode: str = "append") ->
     path = os.path.join(journal_dir(db_path), f"{d}.md")
     existed = os.path.exists(path)
     if mode == "overwrite" or not existed:
+        if existed:   # v1.34: the overwritten page is archived first, like memo_edit / write_interests
+            import shutil
+            arch = os.path.join(journal_dir(db_path), "_archive")
+            os.makedirs(arch, exist_ok=True)
+            shutil.copy2(path, os.path.join(arch, f"{d}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"))
         body = f"# {d}\n\n{content}\n"
         with open(path, "w", encoding="utf-8") as f:
             f.write(body)
@@ -61,6 +66,12 @@ def write(db_path: str, content: str, date: str = None, mode: str = "append") ->
     with open(path, "a", encoding="utf-8") as f:
         f.write(f"\n\n## {datetime.now().strftime('%H:%M')}\n\n{content}\n")
     return f"Appended to journal {d} (+{len(content)} chars)."
+
+
+def written(result) -> bool:
+    """v1.34: True only when a write_journal result reports an actual write (refusals are plain strings)."""
+    r = result.get("result", "") if isinstance(result, dict) else ""
+    return isinstance(r, str) and (r.startswith("Journal ") or r.startswith("Appended to journal"))
 
 
 def list_days(db_path: str, limit: int = 30) -> list:

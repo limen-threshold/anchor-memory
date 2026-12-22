@@ -214,6 +214,8 @@ def log_line(db_path: str, row: dict) -> None:
 # ── one turn ──────────────────────────────────────────────────────────────────
 
 class Presence:
+    _journal_written = False
+
     def __init__(self, db_path: str, pinned_dir: str, upstream: anchor_agent.Upstream,
                  tools: list, handle_tool, default_min: int = None, max_turns: int = 8,
                  room_name: str = "", room_every: int = None, idle_min: int = 20, room_store: bool = False):
@@ -235,7 +237,10 @@ class Presence:
         if name == "alarm_clock":   # v1.30: remembers which kind of beat set it, and rings there
             return anchor_alarms.execute(self.db_path, args, where="room" if self._kind == "room" else "")
         if name in anchor_journal.TOOL_NAMES:
-            return anchor_journal.handle(self.db_path, name, args)
+            r = anchor_journal.handle(self.db_path, name, args)
+            if name == "write_journal" and anchor_journal.written(r):   # v1.34: only a real write counts
+                self._journal_written = True
+            return r
         if name in anchor_newspaper.TOOL_NAMES:
             return anchor_newspaper.handle(self.db_path, name, args)
         return self.handle_tool(name, args)
@@ -295,6 +300,7 @@ class Presence:
     def beat(self, kind: str = "heartbeat", now: datetime = None, alarm: dict = None, dry: bool = False) -> dict:
         now = now or datetime.now()
         self._kind = kind
+        self._journal_written = False
         tools = self.tools + ([anchor_room.LEAVE_TOOL] if kind == "room" else [])
         system, user = self.system(kind), self.user(kind, now, alarm, dry=dry)
         if dry:
@@ -320,8 +326,8 @@ class Presence:
                     except Exception as e:
                         log_line(self.db_path, {"kind": "room", "error": f"store failed (file kept): {type(e).__name__}: {e}"})
         else:
-            wrote = any(t["tool"] == "write_journal" and t["ok"] for t in res["trace"])
-            if text and not wrote:
+            # v1.34: a refused write_journal (door sign in the text, empty content) used to count as written
+            if text and not self._journal_written:
                 anchor_journal.write(self.db_path, text + "\n\n(kept by presence from the reply; write_journal was not called)",
                                      now.strftime("%Y-%m-%d"))
                 path = os.path.join(anchor_journal.journal_dir(self.db_path), f"{now.strftime('%Y-%m-%d')}.md")
@@ -335,11 +341,37 @@ class Presence:
             anchor_alarms.mark_fired(self.db_path, alarm["id"], now)
         log_line(self.db_path, {"kind": kind, "alarm": (alarm or {}).get("id"), "turns": res.get("turns"),
                                 "tools": [t["tool"] for t in res["trace"]], "chars": len(text), "stopped": res.get("stopped"),
-                                "file": path})
+                                "file": path, **({"error": res["error"]} if res.get("error") else {})})
         return {"text": text, "trace": res["trace"], "file": path, "turns": res.get("turns"), "stopped": res.get("stopped")}
 
 
 # ── scheduler ─────────────────────────────────────────────────────────────────
+
+BEAT_HOLD_MIN = 15
+
+
+def beat_held(st: dict, now: datetime) -> bool:
+    """v1.34: after a heartbeat / alarm / journal turn fails before anything happened, the scheduler
+    waits BEAT_HOLD_MIN minutes instead of retrying on every poll (each try is a paid model call)."""
+    hold = st.get("beat_hold_until")
+    return bool(hold) and now < datetime.fromisoformat(hold)
+
+
+def _hold_beats(db_path: str) -> None:
+    st = load_state(db_path)
+    st["beat_hold_until"] = (datetime.now() + timedelta(minutes=BEAT_HOLD_MIN)).isoformat(timespec="minutes")
+    save_state(db_path, st)
+
+
+def _guarded(p: "Presence", kind: str, now: datetime, alarm: dict = None) -> dict:
+    try:
+        return p.beat(kind, now, alarm=alarm)
+    except anchor_agent.NoUpstream:
+        raise
+    except Exception:
+        _hold_beats(p.db_path)
+        raise
+
 
 def room_due(p: Presence, now: datetime, st: dict) -> str:
     """'' when a room beat should run now, else the reason it does not."""
@@ -408,25 +440,25 @@ def run_loop(p: Presence, times: list, every_min: int, quiet, journal_at, poll_s
             mr = mail_tick(p.db_path, now, mail_every, st)
             if mr.get("new"):
                 print(f"[presence] mail: {len(mr['new'])} new ({mr.get('unanswered', 0)} for the AI, {mr.get('held', 0)} held)", flush=True)
-            if not is_quiet(now, quiet):
+            if not is_quiet(now, quiet) and not beat_held(st, now):
                 for a in anchor_alarms.due(p.db_path, now):
                     print(f"[presence] alarm {a['id']} rings", flush=True)
-                    p.beat("room" if a.get("where") == "room" else "heartbeat", now, alarm=a)
+                    _guarded(p, "room" if a.get("where") == "room" else "heartbeat", now, alarm=a)
                     now = datetime.now()
                 if times:
                     for slot in slots_due(now, times, st):
                         print(f"[presence] heartbeat (slot {slot})", flush=True)
-                        p.beat("heartbeat", now)
+                        _guarded(p, "heartbeat", now)
                         st = load_state(p.db_path); st.setdefault("fired", {})[slot] = True; save_state(p.db_path, st)
                 elif every_min:
                     last = st.get("last_heartbeat_at")
                     if not last or (now - datetime.fromisoformat(last)) >= timedelta(minutes=every_min):
                         print("[presence] heartbeat (interval)", flush=True)
-                        p.beat("heartbeat", now)
+                        _guarded(p, "heartbeat", now)
                 if journal_at:
                     for slot in slots_due(now, [journal_at], st, key="journal_fired"):
                         print(f"[presence] journal (slot {slot})", flush=True)
-                        p.beat("journal", now)
+                        _guarded(p, "journal", now)
                         st = load_state(p.db_path); st.setdefault("journal_fired", {})[slot] = True; save_state(p.db_path, st)
                 if not room_due(p, datetime.now(), load_state(p.db_path)):
                     print("[presence] room", flush=True)

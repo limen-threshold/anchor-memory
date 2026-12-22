@@ -55,14 +55,14 @@ class Upstream:
     def ready(self) -> bool:
         return bool(self.transport) or bool(self.url and self.model)
 
-    def chat(self, messages: list, tools: list = None, temperature: float = None) -> dict:
+    def chat(self, messages: list, tools: list = None, temperature: float = None, tool_choice: str = "auto") -> dict:
         if not self.ready():
             raise NoUpstream("no upstream model configured: set ANCHOR_UPSTREAM_URL and ANCHOR_UPSTREAM_MODEL "
                              "(ANCHOR_UPSTREAM_KEY if the endpoint needs one)")
         payload = {"model": self.model, "messages": messages}
         if tools:
             payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload["tool_choice"] = tool_choice
         if temperature is not None:
             payload["temperature"] = temperature
         if self.transport:
@@ -86,25 +86,53 @@ def _tool_result_text(res) -> str:
         return str(res)
 
 
+WRAP_UP_NOTE = ("(Machine note: the steps for this turn are used up — no more tool calls. "
+                "Write down this turn now, in plain text: what you did, found or thought.)")
+
+
 def run_turn(upstream: Upstream, system: str, user: str, tools: list, tool_exec,
              max_turns: int = 8, temperature: float = None, max_tool_result_chars: int = 6000,
-             stop_tools=()) -> dict:
+             stop_tools=(), wrap_up: bool = True) -> dict:
     """One autonomous turn. Returns {"text": final text, "trace": [...], "turns": n, "stopped": reason}.
 
     ``stop_tools`` (v1.30): tool names that end the turn when called (a "leave" tool). The call is traced,
-    never executed, and no further request is made; text written before it is kept. stopped = "left"."""
+    never executed, and no further request is made; text written before it is kept. stopped = "left".
+
+    v1.34:
+    - ``wrap_up``: when ``max_turns`` runs out while the model is still calling tools, one more request
+      is made with ``tool_choice="none"`` and a short machine note asking it to write the turn down —
+      otherwise a turn spent entirely on tools ends with no text at all and nothing is kept.
+      ``stopped`` stays "max_turns"; ``wrapped_up`` is True when that extra request answered.
+    - An upstream failure after the first request no longer throws away what already happened: the
+      result comes back with ``stopped="error"`` and ``error`` set, keeping the text and the trace
+      (tools already ran; a caller that retried would run them again). A failure on the very first
+      request, before anything happened, still raises."""
     oai_tools = mcp_tools_to_openai(tools)
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": user})
     trace, texts, stopped = [], [], "done"
+    wrapped = False
+    turn = 0
+
+    def _partial(e):
+        return {"text": "\n\n".join(texts).strip(), "trace": trace, "turns": turn, "stopped": "error",
+                "error": f"{type(e).__name__}: {e}"}
+
     for turn in range(1, max_turns + 1):
-        resp = upstream.chat(messages, oai_tools or None, temperature)
         try:
-            msg = resp["choices"][0]["message"]
-        except Exception:
-            raise UpstreamError(f"unexpected upstream reply: {str(resp)[:300]}")
+            resp = upstream.chat(messages, oai_tools or None, temperature)
+            try:
+                msg = resp["choices"][0]["message"]
+            except Exception:
+                raise UpstreamError(f"unexpected upstream reply: {str(resp)[:300]}")
+        except NoUpstream:
+            raise
+        except Exception as e:
+            if turn == 1:
+                raise
+            return _partial(e)
         content = msg.get("content")
         if isinstance(content, list):   # some servers return parts
             content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
@@ -143,4 +171,22 @@ def run_turn(upstream: Upstream, system: str, user: str, tools: list, tool_exec,
             break
         if turn == max_turns:
             stopped = "max_turns"
-    return {"text": "\n\n".join(texts).strip(), "trace": trace, "turns": turn, "stopped": stopped}
+            if wrap_up:
+                messages.append({"role": "user", "content": WRAP_UP_NOTE})
+                try:
+                    resp = upstream.chat(messages, oai_tools or None, temperature, tool_choice="none")
+                    msg = resp["choices"][0]["message"]
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+                    if content and content.strip():
+                        texts.append(content.strip())
+                    wrapped = True
+                except NoUpstream:
+                    raise
+                except Exception as e:
+                    out = _partial(e)
+                    out["stopped"] = "max_turns"
+                    return out
+    return {"text": "\n\n".join(texts).strip(), "trace": trace, "turns": turn, "stopped": stopped,
+            "wrapped_up": wrapped}

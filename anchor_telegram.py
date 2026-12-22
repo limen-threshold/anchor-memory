@@ -227,8 +227,21 @@ def handle(db_path: str, name: str, args: dict) -> dict:
 
 # ── the courier's button ──────────────────────────────────────────────────────
 
-def _keyboard(draft_id: int) -> dict:
-    return {"inline_keyboard": [[{"text": "Send", "callback_data": f"mail:send:{draft_id}"},
+def draft_version(db_path: str, draft_id: int) -> str:
+    """v1.34: 8 hex chars naming one version of a draft (its write time + body). The Send button carries
+    it, so a button under an older version cannot send a newer one the person has not read."""
+    import hashlib
+    import anchor_courier
+    rows = anchor_courier._rows(db_path, "id=? AND direction='out'", (draft_id,))
+    if not rows:
+        return ""
+    body = anchor_courier._read_body(rows[0]["body_path"]) or ""
+    return hashlib.sha1(f"{rows[0]['at']}|{body}".encode("utf-8")).hexdigest()[:8]
+
+
+def _keyboard(draft_id: int, version: str = "") -> dict:
+    tail = f":{version}" if version else ""
+    return {"inline_keyboard": [[{"text": "Send", "callback_data": f"mail:send:{draft_id}{tail}"},
                                  {"text": "Discard", "callback_data": f"mail:discard:{draft_id}"}]]}
 
 
@@ -247,7 +260,8 @@ def announce_drafts(db_path: str, call=api) -> int:
         body = anchor_courier._read_body(d["body_path"]).strip()
         text = (f"{MACHINE}A reply is waiting for you.\nTo: {d['name'] or d['address']} <{d['address']}>\nSubject: {d['subject']}\n"
                 f"Draft {d['id']}, written {d['at'][:16].replace('T', ' ')}\n\n{body}")
-        if send(db_path, text, via="machine", call=call, reply_markup=_keyboard(d["id"]))["delivered"]:
+        if send(db_path, text, via="machine", call=call,
+                reply_markup=_keyboard(d["id"], draft_version(db_path, d["id"])))["delivered"]:
             seen[str(d["id"])] = key
             n += 1
     if n:
@@ -262,9 +276,13 @@ def on_callback(db_path: str, cq: dict, call=api, mail_send=None) -> str:
     chat = str(((cq.get("message") or {}).get("chat") or {}).get("id") or (cq.get("from") or {}).get("id") or "")
     if chat != str(cfg.get("chat_id")):
         return "ignored: not the configured chat"
-    m = re.fullmatch(r"mail:(send|discard):(\d+)", cq.get("data") or "")
+    m = re.fullmatch(r"mail:(send|discard):(\d+)(?::([0-9a-f]{8}))?", cq.get("data") or "")
     if not m:
         result = "unknown button"
+    elif m.group(1) == "send" and m.group(3) != draft_version(db_path, int(m.group(2))):
+        # v1.34: the draft was rewritten after this message (or the button predates versions).
+        # The newer version is announced as its own message; only its button can send it.
+        result = "not sent: this draft changed after the message you pressed — send it from the newest message"
     elif m.group(1) == "send":
         try:
             r = (mail_send or anchor_courier.send)(db_path, int(m.group(2)))

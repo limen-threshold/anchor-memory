@@ -30,6 +30,12 @@ remember recall mention mentioned told tell said say ask asked earlier before pr
 """.split())
 
 
+def _HAS_CJK(text) -> bool:
+    """True if the string contains a CJK ideograph or kana/hangul (v1.34)."""
+    return any("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af"
+               for ch in (text or ""))
+
+
 class AnchorDB:
     """SQLite storage with graph layer for memory synapses."""
 
@@ -141,8 +147,8 @@ class AnchorDB:
     # the query side uses (jieba when installed), so a keyword query first asks FTS for candidate
     # ids (prefix match per token) and the LIKE+ORDER query then runs only over those rows. Zero
     # FTS candidates → the full LIKE scan runs exactly as before. Mid-word English substrings
-    # ("hose" inside "firehose") are the one thing FTS cannot see; CJK compounds segment the same
-    # on both sides. ANCHOR_KEYWORD_FTS=0 disables the pre-filter entirely.
+    # ("hose" inside "firehose") are the one thing FTS cannot see. v1.34: CJK queries skip the
+    # pre-filter — jieba does NOT segment the same word the same way in every sentence. ANCHOR_KEYWORD_FTS=0 disables the pre-filter entirely.
     def _ensure_fts(self):
         if not self.use_fts:
             return
@@ -196,8 +202,16 @@ class AnchorDB:
             print(f"[AnchorDB] FTS delete failed (non-fatal): {e}", file=sys.stderr)
 
     def _fts_candidates(self, conn, keywords: list, cap: int) -> list:
-        """Memory ids whose token column prefix-matches any keyword; [] when FTS is off or nothing matches."""
+        """Memory ids whose token column prefix-matches any keyword; [] when FTS is off or nothing matches.
+
+        v1.34: skipped (→ full LIKE scan) when any keyword contains CJK. jieba segments a word
+        differently depending on what surrounds it — 头像 in the query, 鹅头/像 or 圆头/像 in the
+        stored text — so a prefix match on tokens misses rows that LIKE finds. Measured on a real
+        5.4k store: 头像 lost 126 of 199 rows, 颠锅 39 of 225. Latin-script queries keep the
+        pre-filter (whitespace tokenisation is stable on both sides)."""
         if not self.use_fts or not keywords:
+            return []
+        if any(_HAS_CJK(kw) for kw in keywords):
             return []
         terms = []
         for kw in keywords:
@@ -550,6 +564,24 @@ class AnchorDB:
                 (start_iso, end_iso, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def keyword_df(self, groups: list, tag: str = None) -> tuple:
+        """v1.34: (row count, [rows matching each concept group]) in one scan. A row counts for a
+        group when it contains any variant of it (surface or root), the same rule the keyword lane
+        scores with. Used to weight words by rarity and to drop words most memories contain."""
+        if not groups:
+            return 0, []
+        cases, params = [], []
+        for g in groups:
+            cases.append("SUM(CASE WHEN (" + " OR ".join(["text LIKE ?"] * len(g)) + ") THEN 1 ELSE 0 END)")
+            params.extend(f"%{v}%" for v in g)
+        sql = f"SELECT COUNT(*), {', '.join(cases)} FROM memories"
+        if tag:
+            sql += " WHERE tag = ?"
+            params.append(tag)
+        with self._conn() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row[0] or 0), [int(x or 0) for x in tuple(row)[1:]]
 
     def keyword_search(self, query: str, limit: int = 5, tag: str = None) -> list:
         """Search memories + annotations by keyword.
