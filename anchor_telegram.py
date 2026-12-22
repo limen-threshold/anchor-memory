@@ -131,19 +131,34 @@ class _locked:
 
     def __enter__(self):
         _STATE_LOCK.acquire()
-        depth = getattr(_LOCK_DEPTH, "n", 0)
-        if depth == 0:
-            os.makedirs(tg_dir(self.db_path), exist_ok=True)
-            self.f = open(os.path.join(tg_dir(self.db_path), "state.lock"), "a+")
-            try:
-                import fcntl
-                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
-            except ImportError:                      # Windows
-                import msvcrt
-                self.f.seek(0)
-                msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
-            _LOCK_DEPTH.f = self.f
-        _LOCK_DEPTH.n = depth + 1
+        try:
+            depth = getattr(_LOCK_DEPTH, "n", 0)
+            if depth == 0:
+                os.makedirs(tg_dir(self.db_path), exist_ok=True)
+                f = open(os.path.join(tg_dir(self.db_path), "state.lock"), "a+")
+                try:
+                    try:
+                        import fcntl
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                    except ImportError:                      # Windows: LK_LOCK gives up after ~10 s; keep trying
+                        import msvcrt
+                        deadline = time.time() + 120
+                        while True:
+                            try:
+                                f.seek(0)
+                                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                                break
+                            except OSError:
+                                if time.time() > deadline:
+                                    raise
+                except BaseException:
+                    f.close()
+                    raise
+                _LOCK_DEPTH.f = f
+            _LOCK_DEPTH.n = depth + 1
+        except BaseException:
+            _STATE_LOCK.release()          # never leave the thread lock held after a failed enter
+            raise
         return self
 
     def __exit__(self, *exc):

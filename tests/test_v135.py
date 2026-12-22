@@ -140,6 +140,65 @@ class ReadLink(unittest.TestCase):
         self.assertIsNotNone(rl._TEXTY.match("text/html"))
 
 
+class ThirdRound(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "process groups")
+    def test_timeout_kills_the_extractor_and_cleans_temp(self):
+        import glob, subprocess, http.server, socketserver
+        fake = tempfile.mkdtemp()
+        with open(os.path.join(fake, "pdftotext"), "w") as f:
+            f.write("#!/bin/sh\nsleep 300\n")
+        os.chmod(os.path.join(fake, "pdftotext"), 0o755)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.send_header("Content-Type", "application/pdf"); self.end_headers()
+                self.wfile.write(b"%PDF-1.4\n" + b"x" * 1000)
+            def log_message(self, *a):
+                pass
+        srv = socketserver.TCPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        old_path = os.environ["PATH"]
+        os.environ.update({"PATH": fake + os.pathsep + old_path, "ANCHOR_READLINK_ALLOW_PRIVATE": "1", "ANCHOR_READLINK_TIMEOUT": "3"})
+        before = set(glob.glob(os.path.join(tempfile.gettempdir(), "anchor_readlink_*")))
+        try:
+            r = rl.read(f"http://127.0.0.1:{srv.server_address[1]}/x.pdf")
+            self.assertIn("gave up", r["error"])
+            time.sleep(0.5)
+            self.assertEqual(subprocess.run(["pgrep", "-f", fake], capture_output=True).stdout, b"")
+            self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), "anchor_readlink_*"))) - before, set())
+        finally:
+            os.environ["PATH"] = old_path
+            for k in ("ANCHOR_READLINK_ALLOW_PRIVATE", "ANCHOR_READLINK_TIMEOUT"):
+                os.environ.pop(k, None)
+            srv.shutdown()
+
+    def test_more_ipv6_forms_carrying_local_ipv4(self):
+        for a in ("64:ff9b:1::7f00:1", "::ffff:0:7f00:1"):
+            self.assertFalse(rl.ip_ok(a), a)
+
+    def test_failed_lock_enter_releases_the_thread_lock(self):
+        import anchor_telegram as tg
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "file")
+            open(bad, "w").close()
+            real = tg.tg_dir
+            tg.tg_dir = lambda db: os.path.join(bad, "telegram")      # a path under a file: makedirs fails
+            try:
+                with self.assertRaises(OSError):
+                    with tg._locked(d):
+                        pass
+            finally:
+                tg.tg_dir = real
+            done = []
+
+            def other():
+                with tg._locked(d):
+                    done.append(1)
+            t = threading.Thread(target=other)
+            t.start(); t.join(3)
+            self.assertEqual(done, [1])
+
+
 class CorrectionNotes(unittest.TestCase):
     def test_correction_links_recent_memories_and_notes_ride_along(self):
         with tempfile.TemporaryDirectory() as d:

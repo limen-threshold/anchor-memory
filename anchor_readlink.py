@@ -57,6 +57,8 @@ UA = {"User-Agent": "Mozilla/5.0 (Anchor read_link)", "Accept-Encoding": "identi
 _FAKE_IP = ipaddress.ip_network("198.18.0.0/15")
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_V4TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
 _V4COMPAT = ipaddress.ip_network("::/96")
 
 TOOL_DEF = {
@@ -88,7 +90,7 @@ def ip_ok(ip) -> bool:
             return ip_ok(ip.ipv4_mapped)
         if ip.sixtofour:
             return ip_ok(ip.sixtofour)
-        if ip in _NAT64 or (ip in _V4COMPAT and int(ip) > 1):
+        if ip in _NAT64 or ip in _NAT64_LOCAL or ip in _V4TRANSLATED or (ip in _V4COMPAT and int(ip) > 1):
             return ip_ok(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     if ip.is_multicast:
         return False
@@ -222,13 +224,14 @@ def html_to_text(raw: str) -> str:
 
 def _pdf_text(data: bytes) -> str:
     import shutil
-    fd, path = tempfile.mkstemp(suffix=".pdf")
+    fd, path = tempfile.mkstemp(suffix=".pdf", dir=os.getenv("ANCHOR_READLINK_TMPDIR") or None)
     try:
         with os.fdopen(fd, "wb") as f:      # closed before pdftotext opens it (Windows)
             f.write(data)
         exe = shutil.which("pdftotext")
         if exe:
-            out = subprocess.run([exe, "-enc", "UTF-8", "-l", "500", path, "-"], capture_output=True)
+            out = subprocess.run([exe, "-enc", "UTF-8", "-l", "500", path, "-"], capture_output=True,
+                                 timeout=max(5.0, float(os.getenv("ANCHOR_READLINK_TIMEOUT", "90")) - 5))
             if out.returncode != 0 and not out.stdout:
                 raise RuntimeError("this PDF could not be read: " + out.stderr.decode("utf-8", "replace").strip()[-200:])
             text = out.stdout[: TEXT_CAP * 4].decode("utf-8", "replace")
@@ -281,7 +284,10 @@ def _child(url: str) -> dict:
     except Refused as e:
         return {"error": f"not opened: {e}"}
     except Exception as e:
-        return {"error": f"could not open the link: {type(e).__name__}: {str(e)[:200]}"}
+        hint = ""
+        if urllib.request.getproxies() and not _flag("ANCHOR_READLINK_USE_PROXY"):
+            hint = " (a proxy is configured in the environment but not used; set ANCHOR_READLINK_USE_PROXY=1 to use it)"
+        return {"error": f"could not open the link: {type(e).__name__}: {str(e)[:200]}{hint}"}
     try:
         if "pdf" in ctype or data[:5] == b"%PDF-":
             text = _pdf_text(data)
@@ -304,18 +310,51 @@ def _child(url: str) -> dict:
         return {"error": f"could not read the document: {type(e).__name__}: {str(e)[:200]}"}
 
 
-def _run_child(url: str) -> dict:
-    timeout = float(os.getenv("ANCHOR_READLINK_TIMEOUT", "90"))
+def _kill_tree(proc) -> None:
     try:
-        out = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", url],
-                             capture_output=True, timeout=timeout, env=dict(os.environ))
-    except subprocess.TimeoutExpired:
-        return {"error": f"not opened: gave up after {int(timeout)} s"}
-    try:
-        return json.loads(out.stdout[: TEXT_CAP * 6].decode("utf-8", "replace") or "{}") or \
-            {"error": "the reader stopped without an answer" + (f" (exit {out.returncode})" if out.returncode else "")}
+        if os.name == "posix":
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)       # the child and anything it started (pdftotext)
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
     except Exception:
-        return {"error": f"the reader stopped without an answer (exit {out.returncode})"}
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_child(url: str) -> dict:
+    import shutil
+    timeout = float(os.getenv("ANCHOR_READLINK_TIMEOUT", "90"))
+    tmpdir = tempfile.mkdtemp(prefix="anchor_readlink_")
+    here = os.path.dirname(os.path.abspath(__file__))   # also a zip path when installed zipped
+    code = f"import sys; sys.path.insert(0, {here!r}); import anchor_readlink as a; a._child_main({url!r})"
+    kw = {"start_new_session": True} if os.name == "posix" else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    try:
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env={**os.environ, "ANCHOR_READLINK_TMPDIR": tmpdir, "PYTHONIOENCODING": "utf-8"}, **kw)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            proc.communicate()
+            return {"error": f"not opened: gave up after {int(timeout)} s"}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if not out:
+        return {"error": "the reader stopped without an answer" + (f" (exit {proc.returncode}: {err.decode('utf-8', 'replace').strip()[-160:]})" if proc.returncode else "")}
+    try:
+        return json.loads(out.decode("utf-8", "replace"))
+    except Exception:
+        return {"error": "the reader's answer could not be read (too large or cut off)"}
+
+
+def _child_main(url: str) -> None:
+    data = json.dumps(_child(url), ensure_ascii=False).encode("utf-8")   # bytes: never the console code page
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
 
 
 # ── paging and the tool ───────────────────────────────────────────────────────
@@ -333,10 +372,17 @@ def page(text: str, offset: int, size: int) -> str:
     return head + body + tail
 
 
+_FAILED: dict = {}   # url -> (time, error): a failing link is not retried for 5 minutes
+
+
 def read(url: str, offset: int = 0) -> dict:
+    import time as _t
     url = (url or "").strip()
     with _CACHE_LOCK:
         hit = _CACHE.get(url)
+        failed = _FAILED.get(url)
+    if not hit and failed and _t.time() - failed[0] < 300:
+        return {"url": url, "error": failed[1] + " (same answer as a moment ago; not retried for 5 minutes)"}
     if not hit:
         try:
             _check_url(url)                # cheap refusals without spawning a process
@@ -344,6 +390,10 @@ def read(url: str, offset: int = 0) -> dict:
             return {"url": url, "error": f"not opened: {e}"}
         r = _run_child(url)
         if r.get("error"):
+            with _CACHE_LOCK:
+                _FAILED[url] = (_t.time(), r["error"])
+                if len(_FAILED) > 64:
+                    _FAILED.pop(next(iter(_FAILED)))
             return {"url": url, "error": r["error"]}
         kind, text = r["kind"], r["text"]
         m = re.search(r"arxiv\.org/abs/([\w.\-/]+?)(?:v\d+)?(?:[?#]|$)", url)
@@ -371,7 +421,7 @@ def handle(db_path: str, name: str, args: dict) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--child":
-        sys.stdout.write(json.dumps(_child(sys.argv[2]), ensure_ascii=False))
+        _child_main(sys.argv[2])
         sys.exit(0)
     r = read(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0)
     print(r.get("error") or r["text"])
