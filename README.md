@@ -1,6 +1,6 @@
 # Anchor Memory System
 
-> **v1.35.0：能打开链接读全文、更正随记忆走、换嵌入模型不混向量。** 新工具 `read_link`：网页和 PDF（pdftotext 或 pypdf）都能读，长文按 `offset` 分页，arXiv 摘要页指向全文，内网地址默认不开——小鸟衔回来的论文终于能读正文。更正提示：`tag="correction"` 的记忆只在旁表里关联到它之前不久存的几条，召回时那几条带一行「之后记过一条更正」，机器不判谁错、不改原文，挂错可撤销。`ANCHOR_EMBEDDING_MODEL` 换嵌入模型，每个模型独立集合，`anchor_admin.py <目录> reembed --yes` 重建；中文库换 bge-m3 实测更准。另：Telegram 聊天一轮不再卡住按钮；一次搜索的数据库连接 15–25 → 7–9。 [中文说明](docs/release-notes/v1.35.0_zh.md) · [English](docs/release-notes/v1.35.0.md)。
+> **v1.35.0：能打开链接读全文、更正随记忆走、换嵌入模型不混向量。** 新工具 `read_link`：网页和 PDF（pdftotext 或 pypdf）都能读，长文按 `offset` 分页，arXiv 摘要页指向全文，内网地址默认不开（连接只走查过的那个地址），恶意页面和 PDF 有时间、内存、输出上限——小鸟衔回来的论文终于能读正文。更正提示：`tag="correction"` 的记忆只在旁表里关联到它之前不久存的几条，召回时那几条带一行「之后记过一条更正」，机器不判谁错、不改原文，挂错可撤销。`ANCHOR_EMBEDDING_MODEL` 换嵌入模型，每个模型独立集合，`anchor_admin.py <目录> reembed --model <模型> --yes` 双向同步，删除会删到所有集合；中文库换 bge-m3 实测更准。另：Telegram 聊天一轮不再卡住按钮；一次搜索的数据库连接 15–25 → 7–9。 [中文说明](docs/release-notes/v1.35.0_zh.md) · [English](docs/release-notes/v1.35.0.md)。
 
 > **v1.34.0：字面搜索按少见程度算分、心跳不再白跑。** 关键词车道按词的少见程度加权（四成以上记忆都有的词不算，原文里挨着出现再加一点），并拿到和意思车道一样的引用/情绪/新近加分；引用加分上限 0.15 → 0.05——在一个 5.4k 条的真实中文库上，搜「整理桌面」从「8 条全中的记忆全在第 15 名以后」变成前四名都是。中文查询跳过 v1.26 的 FTS5 预筛（分词两边不一致，实测漏 7%）；`search_multi` 的字面名额修好。心跳：步数用完还在调工具时多问一次「写下来」；中途出错保留已发生的部分、不再每分钟重跑；日记被拒不再算写成；邮差按钮带草稿版本，旧消息上的 Send 发不出新版本。LongMemEval-S R@5 436/500（同 v1.33），R@10 475 → 478。 [中文说明](docs/release-notes/v1.34.0_zh.md) · [English](docs/release-notes/v1.34.0.md)。
 
@@ -276,7 +276,7 @@ openai              # OpenAI / DeepSeek / GLM / Ollama (OpenAI-compatible)
 google-generativeai # Gemini
 ```
 
-**Chinese / Japanese / Korean stores:** the default embedder is weak on CJK. Since v1.35 you can switch: `export ANCHOR_EMBEDDING_MODEL=BAAI/bge-m3`, then `python anchor_admin.py <data_dir> reembed --yes` once (each model has its own collection; switching back is instant). See [v1.35 notes](docs/release-notes/v1.35.0.md).
+**Chinese / Japanese / Korean stores:** the default embedder is weak on CJK. Since v1.35 you can switch: `export ANCHOR_EMBEDDING_MODEL=BAAI/bge-m3`, then `python anchor_admin.py <data_dir> reembed --model BAAI/bge-m3 --yes` (each model has its own collection; run `reembed` for a model again before switching back to it). See [v1.35 notes](docs/release-notes/v1.35.0.md).
 
 **First start downloads the embedding model.** `AnchorMemory()` loads `paraphrase-multilingual-MiniLM-L12-v2` (about 470 MB) from huggingface.co the first time it runs, and the MCP server constructs it at startup — so the first `anchor_mcp.py` launch can sit for minutes with no output, and an MCP host may give up and report "could not connect" before the download finishes. Run it once by hand first (`python3 -c "from anchor_memory import AnchorMemory; AnchorMemory('/tmp/anchor_warmup')"`), and if huggingface.co is slow or blocked where you are, point the download at a mirror: `export HF_ENDPOINT=https://hf-mirror.com`. The model embeds at most 128 tokens per text; longer seed snippets are stored whole but only their first ~128 tokens take part in vector recall (the keyword lane still sees the whole text).
 

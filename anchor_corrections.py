@@ -71,31 +71,40 @@ def _ts(s):
 
 def link_recent(db, correction_id: str, quote: str, entity: str = None, entity_of=None) -> list:
     """Link ``correction_id`` to the memories stored within WINDOW_MIN minutes before it.
-    ``entity_of(ids) -> {id: entity}`` lets the caller restrict to the same entity (the entity lives in
-    the vector store's metadata). Returns the linked ids. Never raises."""
+
+    v1.35 review fixes: candidates are taken in insertion order (rowid) before the correction, then
+    filtered on *parsed* timestamps (rows may carry naive UTC, offsets or microseconds — strings do
+    not compare), then on entity, and only then cut to MAX_LINKS. A correction with an entity links
+    only memories with the same entity; one without an entity links only memories without one.
+    ``entity_of(ids) -> {id: entity}`` reads entities (they live in the vector store's metadata).
+    Returns the linked ids. Never raises."""
     if not enabled() or not correction_id:
         return []
     quote = " ".join((quote or "").split())[:QUOTE_CHARS]
     if not quote:
         return []
     try:
+        from datetime import timedelta
         _ensure(db)
         with db._conn() as c:
-            row = c.execute("SELECT timestamp FROM memories WHERE memory_id=?", (correction_id,)).fetchone()
+            row = c.execute("SELECT rowid, timestamp FROM memories WHERE memory_id=?", (correction_id,)).fetchone()
             t0 = _ts(row["timestamp"]) if row else None
             if t0 is None:
                 return []
-            from datetime import timedelta
-            lo = (t0 - timedelta(minutes=WINDOW_MIN)).isoformat()
-            rows = c.execute("SELECT memory_id, timestamp, tag FROM memories WHERE memory_id != ? "
-                             "AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 50",
-                             (correction_id, lo[:19], row["timestamp"])).fetchall()
-        cand = [(r["memory_id"], r["timestamp"]) for r in rows
-                if (r["tag"] or "") != "correction" and (_ts(r["timestamp"]) or t0) <= t0]
-        if entity and entity_of and cand:
-            ents = entity_of([m for m, _ in cand]) or {}
-            cand = [(m, t) for m, t in cand if ents.get(m) == entity]
-        picked = [m for m, _ in cand[:MAX_LINKS]]
+            rows = c.execute("SELECT memory_id, timestamp, tag FROM memories WHERE rowid < ? "
+                             "ORDER BY rowid DESC LIMIT 500", (row["rowid"],)).fetchall()
+        lo = t0 - timedelta(minutes=WINDOW_MIN)
+        cand = []
+        for r in rows:
+            t = _ts(r["timestamp"])
+            if t is None or not (lo <= t <= t0) or (r["tag"] or "").lower() == "correction":
+                continue
+            cand.append((t, r["memory_id"]))
+        if entity_of and cand:
+            ents = entity_of([m for _, m in cand]) or {}
+            cand = [(t, m) for t, m in cand if (ents.get(m) or None) == (entity or None)]
+        cand.sort(reverse=True)                     # closest in time first
+        picked = [m for _, m in cand[:MAX_LINKS]]
         if picked:
             now = datetime.now().isoformat(timespec="seconds")
             with db._conn() as c:
@@ -122,8 +131,10 @@ def notes_for(db, memory_ids: list) -> dict:
             for i in range(0, len(ids), 400):
                 chunk = ids[i:i + 400]
                 for r in c.execute(
-                        f"SELECT memory_id, correction_id, quote FROM correction_links WHERE COALESCE(revoked,0)=0 "
-                        f"AND memory_id IN ({','.join('?' * len(chunk))}) ORDER BY created_at DESC", chunk):
+                        f"SELECT l.memory_id, l.correction_id, l.quote FROM correction_links l "
+                        f"JOIN memories m ON m.memory_id = l.correction_id "      # a deleted correction is not quoted any more
+                        f"WHERE COALESCE(l.revoked,0)=0 "
+                        f"AND l.memory_id IN ({','.join('?' * len(chunk))}) ORDER BY l.created_at DESC", chunk):
                     lines = out.setdefault(r["memory_id"], [])
                     if len(lines) < PER_MEMORY:
                         lines.append(f"a correction was recorded shortly after this one ({r['correction_id']}): «{r['quote']}»")

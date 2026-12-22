@@ -114,24 +114,32 @@ def _state(db_path: str) -> dict:
         return {}
 
 
+# v1.35: the chat turn runs in a worker thread, so state.json has two writers. Every read-modify-write
+# holds this lock, and each save uses its own temp file (a shared "state.json.tmp" could be replaced
+# under another writer).
+_STATE_LOCK = threading.RLock()
+
+
 def _save_state(db_path: str, st: dict) -> None:
+    import tempfile
     os.makedirs(tg_dir(db_path), exist_ok=True)
-    tmp = os.path.join(tg_dir(db_path), "state.json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd, tmp = tempfile.mkstemp(prefix="state.", suffix=".tmp", dir=tg_dir(db_path))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1)
     os.replace(tmp, os.path.join(tg_dir(db_path), "state.json"))
 
 
 def window_id(db_path: str, now: datetime = None, force_new: bool = False) -> str:
     now = now or datetime.now()
-    st = _state(db_path)
-    last = st.get("last_activity")
-    stale = bool(last) and (now - datetime.fromisoformat(last)) > timedelta(hours=NEW_WINDOW_HOURS)
-    if force_new or stale or not st.get("window"):
-        st["window"] = now.strftime("w%Y%m%d_%H%M%S_") + os.urandom(2).hex()   # /new twice in one second is still two windows
-    st["last_activity"] = now.isoformat(timespec="seconds")
-    _save_state(db_path, st)
-    return st["window"]
+    with _STATE_LOCK:
+        st = _state(db_path)
+        last = st.get("last_activity")
+        stale = bool(last) and (now - datetime.fromisoformat(last)) > timedelta(hours=NEW_WINDOW_HOURS)
+        if force_new or stale or not st.get("window"):
+            st["window"] = now.strftime("w%Y%m%d_%H%M%S_") + os.urandom(2).hex()   # /new twice in one second is still two windows
+        st["last_activity"] = now.isoformat(timespec="seconds")
+        _save_state(db_path, st)
+        return st["window"]
 
 
 def record(db_path: str, role: str, text: str, via: str, now: datetime = None, win: str = None) -> None:
@@ -180,17 +188,19 @@ def window_messages(db_path: str, win: str) -> list:
 # ── the mouth ─────────────────────────────────────────────────────────────────
 
 def _fuse_ok(db_path: str, now: datetime) -> bool:
-    st = _state(db_path)
-    cut = (now - timedelta(hours=1)).isoformat(timespec="seconds")
-    recent = [t for t in st.get("mouth_sent", []) if t >= cut]
-    if len(recent) >= FUSE_PER_HOUR:
-        return False
-    st["mouth_sent"] = recent + [now.isoformat(timespec="seconds")]
-    _save_state(db_path, st)
-    return True
+    with _STATE_LOCK:
+        st = _state(db_path)
+        cut = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+        recent = [t for t in st.get("mouth_sent", []) if t >= cut]
+        if len(recent) >= FUSE_PER_HOUR:
+            return False
+        st["mouth_sent"] = recent + [now.isoformat(timespec="seconds")]
+        _save_state(db_path, st)
+        return True
 
 
-def send(db_path: str, text: str, via: str = "mouth", call=api, now: datetime = None, reply_markup: dict = None) -> dict:
+def send(db_path: str, text: str, via: str = "mouth", call=api, now: datetime = None, reply_markup: dict = None,
+         win: str = None) -> dict:
     """Send to the person. Returns {"delivered": bool, ...}; a failure is reported, never swallowed —
     a receipt that says 'sent' when nothing went out teaches the AI that it reached someone."""
     cfg = config()
@@ -212,7 +222,7 @@ def send(db_path: str, text: str, via: str = "mouth", call=api, now: datetime = 
     except Exception as e:
         return {"delivered": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
     if via in ("mouth", "chat"):
-        record(db_path, "assistant", text, via, now)
+        record(db_path, "assistant", text, via, now, win)   # v1.35: a chat answer goes to the window it was asked in
     return {"delivered": True, "chars": len(text), "at": now.strftime("%Y-%m-%d %H:%M")}
 
 
@@ -264,7 +274,8 @@ def announce_drafts(db_path: str, call=api) -> int:
             seen[str(d["id"])] = key
             n += 1
     if n:
-        st = _state(db_path); st["drafts_announced"] = seen; _save_state(db_path, st)
+        with _STATE_LOCK:
+            st = _state(db_path); st.setdefault("drafts_announced", {}).update(seen); _save_state(db_path, st)
     return n
 
 
@@ -281,9 +292,10 @@ def on_callback(db_path: str, cq: dict, call=api, mail_send=None) -> str:
     elif m.group(1) == "send" and not m.group(3):
         # v1.34: a button from before versions. Forget that this draft was announced, so the next
         # announce sends it again with a versioned button (and a working Discard).
-        st = _state(db_path)
-        st.get("drafts_announced", {}).pop(m.group(2), None)
-        _save_state(db_path, st)
+        with _STATE_LOCK:
+            st = _state(db_path)
+            st.get("drafts_announced", {}).pop(m.group(2), None)
+            _save_state(db_path, st)
         result = "not sent: this button is from an older version — the draft will be sent to you again with new buttons"
     elif m.group(1) == "send":
         try:
@@ -311,8 +323,10 @@ def on_callback(db_path: str, cq: dict, call=api, mail_send=None) -> str:
 _THINK = re.compile(r"<think>.*?</think>\s*|^.*?</think>\s*", re.S)
 
 
-def chat_turn(db_path: str, texts: list, post=None, now: datetime = None) -> str:
-    """One turn: the person's line(s) → the same chat endpoint their other windows use → the answer."""
+def chat_turn(db_path: str, texts: list, post=None, now: datetime = None, with_window: bool = False):
+    """One turn: the person's line(s) → the same chat endpoint their other windows use → the answer.
+    ``with_window`` (v1.35): return (answer, window id) so the answer is filed in the window it was asked
+    in even if /new arrived while the model was thinking."""
     cfg = config()
     now = now or datetime.now()
     win = window_id(db_path, now)
@@ -328,7 +342,8 @@ def chat_turn(db_path: str, texts: list, post=None, now: datetime = None) -> str
     text = data["choices"][0]["message"].get("content") or ""
     if isinstance(text, list):
         text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
-    return _THINK.sub("", text).strip()
+    answer = _THINK.sub("", text).strip()
+    return (answer, win) if with_window else answer
 
 
 class Bridge:
@@ -356,7 +371,8 @@ class Bridge:
             self._machine("new window. Memory carries on; only the verbatim lines start fresh.")
             return "new window"
         if cmd == "/outbox":
-            st = _state(self.db_path); st["drafts_announced"] = {}; _save_state(self.db_path, st)
+            with _STATE_LOCK:
+                st = _state(self.db_path); st["drafts_announced"] = {}; _save_state(self.db_path, st)
             n = announce_drafts(self.db_path, self.call)
             if not n:
                 self._machine("no drafts waiting.")
@@ -413,14 +429,15 @@ class Bridge:
         except Exception:
             pass
         try:
-            answer = chat_turn(self.db_path, texts, self.post)
+            out = chat_turn(self.db_path, texts, self.post, with_window=True)
+            answer, win = out if isinstance(out, tuple) else (out, None)
         except Exception as e:
             self._machine(f"this turn did not run: {type(e).__name__}: {str(e)[:200]}")
             return "error"
         if not answer:
             self._machine("this turn came back empty.")
             return "empty"
-        r = send(self.db_path, answer, via="chat", call=self.call)
+        r = send(self.db_path, answer, via="chat", call=self.call, win=win)
         return "answered" if r["delivered"] else "undelivered"
 
 
@@ -437,7 +454,8 @@ def poll(db_path: str, call=api, once: bool = False) -> None:
                      allowed_updates=["message", "callback_query"])
             for u in r.get("result", []):
                 offset = u["update_id"] + 1
-                st = _state(db_path); st["offset"] = offset; _save_state(db_path, st)   # before handling: a crash must not replay a Send
+                with _STATE_LOCK:   # before handling: a crash must not replay a Send
+                    st = _state(db_path); st["offset"] = offset; _save_state(db_path, st)
                 try:
                     print(f"[telegram] update {u['update_id']}: {br.on_update(u)}", flush=True)
                 except Exception as e:

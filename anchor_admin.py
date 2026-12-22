@@ -74,9 +74,12 @@ def _ids_by_source(data_dir, source):
         import chromadb
     except ImportError:
         return None
-    coll = chromadb.PersistentClient(path=os.path.join(data_dir, "chroma")).get_or_create_collection(name="memories")
-    got = coll.get(where={"source": source}, include=[])
-    return list(got.get("ids") or [])
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import anchor_memory
+    ids = []
+    for coll in anchor_memory.vector_collections(chromadb.PersistentClient(path=os.path.join(data_dir, "chroma"))):
+        ids += [i for i in (coll.get(where={"source": source}, include=[]).get("ids") or []) if i not in ids]
+    return ids
 
 
 def _where(args, conn):
@@ -160,14 +163,12 @@ def cmd_delete(conn, args, data_dir):
     # (AnchorDB.delete also clears edges). Chroma import is local so that
     # count/list/demote work even on a machine without chromadb installed.
     import chromadb
-    collection = chromadb.PersistentClient(
-        path=os.path.join(data_dir, "chroma")).get_or_create_collection(name="memories")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import anchor_memory
     from anchor_db import AnchorDB
     db = AnchorDB(os.path.join(data_dir, "memories.db"))
     ids = [r["memory_id"] for r in rows]
-    for chunk_start in range(0, len(ids), 100):
-        collection.delete(ids=ids[chunk_start:chunk_start + 100])
+    anchor_memory.delete_vectors(chromadb.PersistentClient(path=os.path.join(data_dir, "chroma")), ids)   # v1.35: all embedders
     for mid in ids:
         db.delete(mid)
     remaining = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
@@ -360,14 +361,11 @@ def cmd_ui(conn, args, data_dir):
             bak = _backup(data_dir)
             if op == "delete":
                 import chromadb
-                collection = chromadb.PersistentClient(
-                    path=os.path.join(data_dir, "chroma")
-                ).get_or_create_collection(name="memories")
                 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import anchor_memory
                 from anchor_db import AnchorDB
                 db = AnchorDB(os.path.join(data_dir, "memories.db"))
-                for i in range(0, len(ids), 100):
-                    collection.delete(ids=ids[i:i + 100])
+                anchor_memory.delete_vectors(chromadb.PersistentClient(path=os.path.join(data_dir, "chroma")), ids)
                 for mid in ids:
                     db.delete(mid)
                 done = f"deleted {len(ids)} memories (both layers, edges cleared)"
@@ -402,48 +400,58 @@ def cmd_ui(conn, args, data_dir):
 
 
 def cmd_reembed(conn, args, data_dir):
-    """v1.35: build the vector collection for the configured embedder (ANCHOR_EMBEDDING_MODEL or --model)
-    from the SQLite rows. Metadata (timestamp, tag, source, entity) is copied from the default collection
-    when it has the row. Nothing else changes; the old collection stays, so switching back is instant."""
+    """v1.35: bring the vector collection of an embedder (ANCHOR_EMBEDDING_MODEL or --model) in line with
+    SQLite: embed rows it lacks, re-embed rows whose text changed, drop vectors whose memory is gone.
+    Metadata (source, entity) is taken from whichever collection already has the row; tag and
+    timestamp always come from SQLite. Safe to re-run after an interruption. Without --yes it only
+    reports what it would do. Run it for the old model too before switching back, to pick up rows
+    stored meanwhile."""
     import chromadb
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import anchor_memory
-    from sentence_transformers import SentenceTransformer
     model = args.model or os.getenv("ANCHOR_EMBEDDING_MODEL", "").strip() or anchor_memory.DEFAULT_EMBEDDING_MODEL
     name = anchor_memory.collection_name_for(model)
     client = chromadb.PersistentClient(path=os.path.join(data_dir, "chroma"))
-    target = client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
-    try:
-        source = client.get_collection("memories") if name != "memories" else None
-    except Exception:
-        source = None
-    rows = conn.execute("SELECT memory_id, text, timestamp, tag FROM memories").fetchall()
-    have = set(target.get(include=[]).get("ids") or [])
-    todo = [r for r in rows if r["memory_id"] not in have]
-    print(f"model {model} → collection {name}: {len(rows)} memories, {len(have)} already there, {len(todo)} to embed")
-    if not todo:
+    target = client.get_or_create_collection(
+        name=name, metadata={"hnsw:space": "cosine", "embedding_model": anchor_memory.normalize_model_name(model)})
+    rows = {r["memory_id"]: r for r in conn.execute("SELECT memory_id, text, timestamp, tag FROM memories").fetchall()}
+    have = {}
+    got = target.get(include=["documents"])
+    for i_, d in zip(got.get("ids") or [], got.get("documents") or []):
+        have[i_] = d
+    todo = [mid for mid, r in rows.items() if have.get(mid) != (r["text"] or "")]
+    gone = [mid for mid in have if mid not in rows]
+    print(f"model {model} → collection {name}: {len(rows)} memories; {len(todo)} to embed "
+          f"({sum(1 for m in todo if m in have)} changed), {len(gone)} vectors without a memory")
+    if not (todo or gone):
         return
     if not args.yes:
-        print("dry run — add --yes to embed")
+        print("dry run — add --yes to apply")
         return
+    if gone:
+        for k in range(0, len(gone), 400):
+            target.delete(ids=gone[k:k + 400])
+    if not todo:
+        print("done.")
+        return
+    from sentence_transformers import SentenceTransformer
     emb = SentenceTransformer(model)
-    for i in range(0, len(todo), 64):
-        chunk = todo[i:i + 64]
-        ids = [r["memory_id"] for r in chunk]
+    others = [c for c in anchor_memory.vector_collections(client) if c.name != name]
+    for k in range(0, len(todo), 64):
+        ids = todo[k:k + 64]
         old = {}
-        if source is not None:
-            got = source.get(ids=ids, include=["metadatas"])
-            old = {k: (m or {}) for k, m in zip(got.get("ids") or [], got.get("metadatas") or [])}
+        for coll in others:   # first collection that has the row wins
+            g = coll.get(ids=[x for x in ids if x not in old], include=["metadatas"])
+            for x, md in zip(g.get("ids") or [], g.get("metadatas") or []):
+                old.setdefault(x, md or {})
         metas = []
-        for r in chunk:
-            m = dict(old.get(r["memory_id"]) or {})
-            m.setdefault("memory_id", r["memory_id"])
-            m.setdefault("timestamp", r["timestamp"] or "")
-            m.setdefault("tag", r["tag"] or "general")
+        for mid in ids:
+            m = dict(old.get(mid) or {})
+            m.update({"memory_id": mid, "timestamp": rows[mid]["timestamp"] or "", "tag": rows[mid]["tag"] or "general"})
             metas.append(m)
-        vecs = emb.encode([r["text"] or "" for r in chunk]).tolist()
-        target.upsert(ids=ids, embeddings=vecs, documents=[r["text"] or "" for r in chunk], metadatas=metas)
-        print(f"  {min(i + 64, len(todo))}/{len(todo)}", flush=True)
+        texts = [rows[mid]["text"] or "" for mid in ids]
+        target.upsert(ids=ids, embeddings=emb.encode(texts).tolist(), documents=texts, metadatas=metas)
+        print(f"  {min(k + 64, len(todo))}/{len(todo)}", flush=True)
     print(f"done. Start Anchor with ANCHOR_EMBEDDING_MODEL={model} to use it.")
 
 

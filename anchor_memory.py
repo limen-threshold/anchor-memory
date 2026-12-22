@@ -150,14 +150,47 @@ def parse_date_range(query: str, now: datetime = None):
 DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 
 
+def normalize_model_name(model: str) -> str:
+    """'sentence-transformers/paraphrase-…/' and 'paraphrase-…' are the same model."""
+    m = (model or "").strip().rstrip("/")
+    if m.startswith("sentence-transformers/"):
+        m = m[len("sentence-transformers/"):]
+    return m
+
+
 def collection_name_for(model: str) -> str:
     """v1.35: the default model keeps the original collection name ("memories"); any other model gets
-    its own collection, so vectors from two models never share an index."""
+    its own collection, so vectors from two models never share an index.
+    ANCHOR_VECTOR_COLLECTION overrides the name (e.g. to keep using "memories" with a custom model
+    you were already running before v1.35)."""
+    forced = os.getenv("ANCHOR_VECTOR_COLLECTION", "").strip()
+    if forced:
+        return forced
+    model = normalize_model_name(model)
     if not model or model == DEFAULT_EMBEDDING_MODEL:
         return "memories"
     import hashlib
     slug = re.sub(r"[^A-Za-z0-9]+", "_", model).strip("_")[:40] or "model"
     return f"memories__{slug}_{hashlib.sha1(model.encode('utf-8')).hexdigest()[:6]}"
+
+
+def vector_collections(client) -> list:
+    """v1.35: every Anchor vector collection in this store (one per embedder ever used)."""
+    out = []
+    for c in client.list_collections():
+        name = c if isinstance(c, str) else getattr(c, "name", "")
+        if name == "memories" or name.startswith("memories__"):
+            out.append(client.get_collection(name))
+    return out
+
+
+def delete_vectors(client, ids: list) -> None:
+    """v1.35: a deleted memory leaves no vector in ANY embedder's collection — otherwise switching
+    models would bring it back."""
+    ids = list(ids or [])
+    for coll in vector_collections(client):
+        for i in range(0, len(ids), 400):
+            coll.delete(ids=ids[i:i + 400])
 
 
 class AnchorMemory:
@@ -178,21 +211,22 @@ class AnchorMemory:
         self._collection_name = collection_name_for(embedding_model)
         self._embedder = SentenceTransformer(embedding_model)
         self._client = chromadb.PersistentClient(path=os.path.join(db_path, "chroma"))
+        self._collection_name = self._adopt_legacy(self._collection_name, embedding_model)
         self._collection = self._client.get_or_create_collection(
             name=self._collection_name,
-            metadata={"hnsw:space": "cosine"},
+            metadata={"hnsw:space": "cosine", "embedding_model": normalize_model_name(embedding_model)},
         )
         self.db_path = db_path   # the data directory (transcripts/, verify_ledger.jsonl live beside the DB; v1.20)
         self._db_path = os.path.join(db_path, "memories.db")
         self.db = AnchorDB(self._db_path)
-        if self._collection_name != "memories":   # v1.35: a fresh collection for a new embedder starts empty
-            try:
-                if self._collection.count() == 0 and self.db.row_count() > 0:
-                    print(f"[AnchorMemory] embedder {embedding_model}: its collection is empty — run "
-                          f"`python anchor_admin.py {db_path} reembed --yes` to build it (search finds nothing until then)",
-                          file=sys.stderr)
-            except Exception:
-                pass
+        try:   # v1.35: a collection built for another embedder may be missing rows (new, or partly built)
+            have, rows = self._collection.count(), self.db.row_count()
+            if have < rows:
+                print(f"[AnchorMemory] embedder {embedding_model}: its vector collection has {have} of {rows} memories — run "
+                      f"`python anchor_admin.py {db_path} reembed --model {embedding_model} --yes` to fill it "
+                      f"(memories without a vector are found only by keyword until then)", file=sys.stderr)
+        except Exception:
+            pass
         # Eager concept-based linking on store(). Default OFF in v1.7.1 after
         # over-connection issues (median degree 110, max 596 on a 1k-node graph).
         # Set True to opt-in. Requires concept_link.py and an Anthropic API key.
@@ -358,8 +392,14 @@ class AnchorMemory:
         # instead of becoming a second row that then competes with the first
         # at recall time. Re-storing the SAME id is an edit, not a duplicate —
         # it goes through the upsert path untouched.
-        # v1.35: a correction is never folded into the memory it corrects (they are near-identical by construction)
-        survivor = None if tag == "correction" else self._near_dup_survivor(memory_id, text, embedding, entity=entity)
+        # v1.35: a correction is never folded into the memory it corrects (they are near-identical by
+        # construction) — but a correction repeated turn after turn still folds into the earlier copy.
+        is_corr = (tag or "").strip().lower() == "correction"
+        survivor = self._near_dup_survivor(memory_id, text, embedding, entity=entity)
+        if survivor and is_corr:
+            _srow = self.db.get(survivor) or {}
+            if (_srow.get("tag") or "").strip().lower() != "correction":
+                survivor = None
         if survivor:
             try:
                 self.db.cite(survivor)
@@ -439,7 +479,7 @@ class AnchorMemory:
 
         # v1.35: a correction is linked (side table only) to the memories stored shortly before it;
         # they carry a note when recalled. See anchor_corrections.
-        if tag == "correction":
+        if is_corr:
             try:
                 import anchor_corrections
                 anchor_corrections.link_recent(self.db, memory_id, context or text, entity=entity,
@@ -448,6 +488,29 @@ class AnchorMemory:
                 print(f"[AnchorMemory] correction link skipped: {e}", file=sys.stderr)
 
         return memory_id
+
+    def _adopt_legacy(self, name: str, model: str) -> str:
+        """Before v1.35 every model wrote to "memories". A store built with a custom model keeps using
+        that collection when its vectors have this model's dimension and not the default's (384)."""
+        if name == "memories" or os.getenv("ANCHOR_VECTOR_COLLECTION", "").strip():
+            return name
+        try:
+            existing = {getattr(c, "name", c) for c in self._client.list_collections()}
+            if name in existing or "memories" not in existing:
+                return name
+            legacy = self._client.get_collection("memories")
+            if (legacy.metadata or {}).get("embedding_model") or legacy.count() == 0:
+                return name
+            got = legacy.get(limit=1, include=["embeddings"])
+            dim = len(got["embeddings"][0]) if got.get("embeddings") is not None and len(got["embeddings"]) else 0
+            mine = len(self._embedder.encode("x"))
+            if dim and dim == mine and dim != 384:
+                print(f"[AnchorMemory] using the existing 'memories' collection (built with a {dim}-d model before v1.35)",
+                      file=sys.stderr)
+                return "memories"
+        except Exception:
+            pass
+        return name
 
     def _entities_for(self, ids: list) -> dict:
         try:
@@ -681,6 +744,8 @@ class AnchorMemory:
             if dist <= 0.8 and meta is not None]
         # v1.26: one query for every candidate's usage_count/emotion_score (was two connections per row)
         stats = self.db.stats_for([m.get("memory_id", "unknown") for _, m, _ in hits])
+        # v1.35: a vector whose memory is gone from SQLite (deleted elsewhere) is never returned
+        hits = [(doc, meta, dist) for doc, meta, dist in hits if meta.get("memory_id") in stats]
         for doc, meta, dist in hits:
             mid = meta.get("memory_id", "unknown")
             ts = meta.get("timestamp", "")
@@ -773,6 +838,7 @@ class AnchorMemory:
         for c in chosen:
             if _notes.get(c["memory_id"]):
                 c["correction_notes"] = _notes[c["memory_id"]]
+                c["correction_notes_label"] = "relayed by the machine, not a verdict"
             if include_context:
                 ctx = _ctxs.get(c["memory_id"])
                 if ctx:
@@ -1053,7 +1119,7 @@ class AnchorMemory:
         try:
             if memory_id not in self.db.archive_rows([memory_id], reason):
                 return False
-            self._collection.delete(ids=[memory_id])
+            delete_vectors(self._client, [memory_id])   # v1.35: every embedder's collection
             return bool(self.db.delete(memory_id, reason, archived=True))
         except Exception:
             return False
@@ -1070,8 +1136,7 @@ class AnchorMemory:
         ids = self.db.archive_rows(self.db.short_expired_ids(days), reason=f"decay_short>{days}d")
         if not ids:
             return 0
-        for i in range(0, len(ids), 400):
-            self._collection.delete(ids=ids[i:i + 400])
+        delete_vectors(self._client, ids)   # v1.35: every embedder's collection
         return self.db.decay_short(days, ids=ids, archived=True)
 
     def merge_memories(self, survivor_id: str, duplicate_id: str) -> dict:

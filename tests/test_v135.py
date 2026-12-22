@@ -66,6 +66,27 @@ class ReadLink(unittest.TestCase):
     def test_html_to_text_drops_scripts(self):
         self.assertEqual(rl.html_to_text("<p>Hi&amp;bye</p><script>evil()</script>"), "Hi&bye")
 
+    def test_hostile_html_is_linear(self):
+        t = time.time()
+        rl.html_to_text("<script>" * 40000)
+        rl.html_to_text("<" * 320000)
+        self.assertLess(time.time() - t, 5)
+
+    def test_address_rules(self):
+        for a, ok in [("8.8.8.8", True), ("100.64.1.2", False), ("2002:7f00:1::1", False), ("::ffff:10.0.0.1", False),
+                      ("169.254.169.254", False), ("198.18.0.5", True), ("127.0.0.1", False)]:
+            self.assertEqual(rl.ip_ok(a), ok, a)
+
+    def test_connection_uses_the_checked_resolution(self):
+        import socket
+        real = socket.getaddrinfo
+        socket.getaddrinfo = lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        try:
+            with self.assertRaises(rl.Refused):
+                rl._connect_checked("public.example", 80, 1)
+        finally:
+            socket.getaddrinfo = real
+
     def test_refuses_local_and_non_http(self):
         self.assertIn("not opened", rl.read("http://localhost:1/x").get("error", ""))
         self.assertIn("not opened", rl.read("http://127.0.0.1:1/x").get("error", ""))
@@ -132,7 +153,98 @@ class CorrectionNotes(unittest.TestCase):
             os.environ.pop("ANCHOR_CORRECTION_NOTES", None)
 
 
+class ReviewFixes135(unittest.TestCase):
+    def test_correction_window_uses_real_time_and_entity_rules(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = _mem(d)
+            base = datetime(2026, 12, 22, 12, 0, 0)
+            m.store("aware", "met Jo Monday", entity="s1", timestamp=(base - timedelta(minutes=20)).isoformat() + "+00:00")
+            m.store("old", "much older", entity="s1", timestamp=(base - timedelta(hours=2)).isoformat())
+            for i in range(60):
+                m.store(f"b{i}", f"other pair line {i}", entity="s2", timestamp=(base - timedelta(minutes=10)).isoformat())
+            m.store("noent", "no entity line", timestamp=(base - timedelta(minutes=5)).isoformat())
+            m.store("c", "it was Tuesday", tag="Correction", entity="s1", context="no, Tuesday", timestamp=base.isoformat())
+            self.assertEqual(sorted(ac.notes_for(m.db, ["aware", "old", "noent", "b0"])), ["aware"])
+
+    def test_deleted_correction_is_not_quoted_and_repeats_merge(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = _mem(d)
+            now = datetime.utcnow()
+            m.store("a", "lunch on Monday", timestamp=(now - timedelta(minutes=5)).isoformat())
+            m.store("c", "it was Tuesday", tag="correction", context="Tuesday", timestamp=now.isoformat())
+            m.near_dup_merge_sim = 0.5
+            self.assertEqual(m.store("c2", "it was Tuesday", tag="correction"), "c")   # same correction again folds
+            self.assertIn("a", ac.notes_for(m.db, ["a"]))
+            m.delete("c")
+            self.assertNotIn("a", ac.notes_for(m.db, ["a"]))
+
+    def test_delete_reaches_every_collection_and_orphans_are_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = _mem(d)
+            m.store("a", "the windmill was red and yellow")
+            m2 = _mem(d, model="BAAI/bge-m3")
+            m2.store("a", "the windmill was red and yellow")
+            m.delete("a")
+            self.assertEqual(m2._collection.count(), 0)
+            m2._collection.upsert(ids=["ghost"], embeddings=[HashEmbedder().encode("windmill").tolist()],
+                                  documents=["windmill ghost"], metadatas=[{"memory_id": "ghost", "timestamp": "", "tag": "x"}])
+            self.assertEqual([r for r in m2.search("windmill", n_results=3, hebbian=False, no_cite=True, associate=False)
+                              if r["memory_id"] == "ghost"], [])
+
+    def test_reembed_syncs_both_ways(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = _mem(d)
+            m.store("a", "first text", entity="s1")
+            m.store("b", "second")
+            sys.modules["sentence_transformers"] = types.SimpleNamespace(SentenceTransformer=HashEmbedder)
+            import anchor_admin
+            run = lambda: anchor_admin.cmd_reembed(anchor_admin._connect(d), types.SimpleNamespace(model="BAAI/bge-m3", yes=True), d)
+            run()
+            m2 = _mem(d, model="BAAI/bge-m3")
+            m.db.update_text("a", "edited text") if hasattr(m.db, "update_text") else m.db._conn().execute("UPDATE memories SET text='edited text', tag='project' WHERE memory_id='a'").connection.commit()
+            m2._collection.upsert(ids=["gone"], embeddings=[HashEmbedder().encode("x").tolist()], documents=["x"], metadatas=[{"memory_id": "gone"}])
+            run()
+            got = m2._collection.get(ids=["a", "gone"], include=["documents", "metadatas"])
+            self.assertEqual(got["ids"], ["a"])
+            self.assertEqual(got["documents"][0], "edited text")
+            self.assertEqual(got["metadatas"][0]["entity"], "s1")
+
+    def test_legacy_custom_model_keeps_its_collection(self):
+        class Wide(HashEmbedder):
+            def encode(self, text, *a, **k):
+                v = HashEmbedder.encode(self, text)
+                return np.concatenate([v, v], axis=-1)
+        with tempfile.TemporaryDirectory() as d:
+            import chromadb
+            c = chromadb.PersistentClient(path=os.path.join(d, "chroma")).get_or_create_collection("memories", metadata={"hnsw:space": "cosine"})
+            c.upsert(ids=["a"], embeddings=[Wide().encode("x").tolist()], documents=["x"], metadatas=[{"memory_id": "a"}])
+            anchor_memory.SentenceTransformer = Wide
+            m = anchor_memory.AnchorMemory(d, embedding_model="my/custom-128d")
+            self.assertEqual(m._collection_name, "memories")
+
+
 class TelegramBackground(unittest.TestCase):
+    def test_answer_goes_to_the_window_it_was_asked_in(self):
+        import anchor_telegram as tg
+        os.environ.update({"ANCHOR_TELEGRAM_TOKEN": "t", "ANCHOR_TELEGRAM_CHAT_ID": "1", "ANCHOR_TELEGRAM_CHAT_URL": "http://x"})
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                api = lambda *a, **k: {"ok": True, "result": {"message_id": 1}}
+
+                def post(url, body, key):
+                    tg.window_id(d, force_new=True)          # /new arrives while the model thinks
+                    return {"choices": [{"message": {"content": "answer"}}]}
+                br = tg.Bridge(d, api, post=post)
+                br.pending, br.first_at = ["question"], time.time() - 10
+                w0 = tg.window_id(d)
+                self.assertEqual(br.flush(force=True), "answered")
+                import json as _j
+                rows = [_j.loads(l) for l in open(os.path.join(tg.tg_dir(d), "window.jsonl"), encoding="utf-8")]
+                self.assertEqual({r["window"] for r in rows}, {w0})
+        finally:
+            for k in ("ANCHOR_TELEGRAM_TOKEN", "ANCHOR_TELEGRAM_CHAT_ID", "ANCHOR_TELEGRAM_CHAT_URL"):
+                os.environ.pop(k, None)
+
     def test_turn_runs_in_background_one_at_a_time(self):
         import anchor_telegram as tg
         os.environ.update({"ANCHOR_TELEGRAM_TOKEN": "t", "ANCHOR_TELEGRAM_CHAT_ID": "1", "ANCHOR_TELEGRAM_CHAT_URL": "http://x"})
@@ -141,7 +253,7 @@ class TelegramBackground(unittest.TestCase):
                 gate = threading.Event()
                 calls = []
 
-                def slow(db, texts, post=None):
+                def slow(db, texts, post=None, **k):
                     calls.append(texts); gate.wait(5); return "ok"
                 real = tg.chat_turn
                 tg.chat_turn = slow
