@@ -30,6 +30,26 @@ remember recall mention mentioned told tell said say ask asked earlier before pr
 """.split())
 
 
+_LIKE = "text LIKE ? ESCAPE '\\'"
+
+
+def _like_pat(v: str) -> str:
+    """v1.34: LIKE pattern for a literal substring — % and _ in a keyword are matched as themselves
+    (before, `api_key` matched `api-key`, `apiXkey`, …, so its document frequency was wrong)."""
+    v = (v or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{v}%"
+
+
+def _clean_groups(groups) -> list:
+    """Drop empty variants and empty groups (a [[]] group would otherwise produce invalid SQL)."""
+    out = []
+    for g in groups or []:
+        g = [v for v in (g or []) if v and str(v).strip()]
+        if g:
+            out.append(g)
+    return out
+
+
 def _HAS_CJK(text) -> bool:
     """True if the string contains a CJK ideograph or kana/hangul (v1.34)."""
     return any("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af"
@@ -569,21 +589,38 @@ class AnchorDB:
         """v1.34: (row count, [rows matching each concept group]) in one scan. A row counts for a
         group when it contains any variant of it (surface or root), the same rule the keyword lane
         scores with. Used to weight words by rarity and to drop words most memories contain."""
+        groups = [list(g or []) for g in (groups or [])]
         if not groups:
             return 0, []
-        cases, params = [], []
-        for g in groups:
-            cases.append("SUM(CASE WHEN (" + " OR ".join(["text LIKE ?"] * len(g)) + ") THEN 1 ELSE 0 END)")
-            params.extend(f"%{v}%" for v in g)
-        sql = f"SELECT COUNT(*), {', '.join(cases)} FROM memories"
-        if tag:
-            sql += " WHERE tag = ?"
-            params.append(tag)
         with self._conn() as conn:
-            row = conn.execute(sql, params).fetchone()
-        return int(row[0] or 0), [int(x or 0) for x in tuple(row)[1:]]
+            # Cache keyed on the store's shape: the counts are a full-table aggregate (FTS cannot
+            # answer them), so a repeated word — the proxy asks several intents per turn, and the
+            # same names recur all day — is counted once per store change, not once per query.
+            if tag:
+                stamp = tuple(conn.execute("SELECT COUNT(*), MAX(rowid) FROM memories WHERE tag = ?", (tag,)).fetchone())
+            else:
+                stamp = tuple(conn.execute("SELECT COUNT(*), MAX(rowid) FROM memories").fetchone())
+            cache = getattr(self, "_df_cache", None)
+            if cache is None or cache.get("_stamp") != (stamp, tag) or len(cache) > 2048:
+                cache = self._df_cache = {"_stamp": (stamp, tag)}
+            keys = [tuple(_clean_groups([g])[0]) if _clean_groups([g]) else () for g in groups]
+            todo = [k for k in dict.fromkeys(keys) if k and k not in cache]
+            if todo:
+                cases, params = [], []
+                for k in todo:
+                    cases.append("SUM(CASE WHEN (" + " OR ".join([_LIKE] * len(k)) + ") THEN 1 ELSE 0 END)")
+                    params.extend(_like_pat(v) for v in k)
+                sql = f"SELECT {', '.join(cases)} FROM memories"
+                if tag:
+                    sql += " WHERE tag = ?"
+                    params.append(tag)
+                row = conn.execute(sql, params).fetchone()
+                for k, x in zip(todo, tuple(row)):
+                    cache[k] = int(x or 0)
+        return int(stamp[0] or 0), [cache.get(k, 0) if k else 0 for k in keys]
 
-    def keyword_search(self, query: str, limit: int = 5, tag: str = None) -> list:
+    def keyword_search(self, query: str, limit: int = 5, tag: str = None,
+                       groups: list = None, weights: list = None) -> list:
         """Search memories + annotations by keyword.
 
         Tokenizes query (Chinese-aware via jieba if installed), then runs
@@ -591,25 +628,33 @@ class AnchorDB:
         segmented to ["记忆", "质量", "问题"] and any memory containing any
         of those tokens matches.
         """
-        groups = self.keyword_groups(query)
-        if not groups:
-            # Fallback: treat whole query as a single token
-            groups = [[query.strip()]] if query.strip() else []
+        # v1.34: callers that already hold concept groups (the keyword lane) pass them, with optional
+        # per-group weights, so the pool is ranked by the same rarity the lane scores with.
+        if groups is not None:
+            groups = _clean_groups(groups)
+            if weights is not None and len(weights) != len(groups):
+                weights = None
+        else:
+            groups = self.keyword_groups(query)
+            weights = None
             if not groups:
-                return []
+                # Fallback: treat whole query as a single token
+                groups = [[query.strip()]] if query.strip() else []
+        if not groups:
+            return []
         keywords = [v for g in groups for v in g]   # every surface word + root variant (v1.27)
 
-        like_clauses = " OR ".join(["text LIKE ?"] * len(keywords))
-        like_params = [f"%{kw}%" for kw in keywords]
+        like_clauses = " OR ".join([_LIKE] * len(keywords))
+        like_params = [_like_pat(kw) for kw in keywords]
         # v1.25: rank by matched-keyword count BEFORE the LIMIT. Without this the pool was the
         # first `limit` rows in rowid order, and a store with >limit rows containing one common
         # token silently dropped the rows that matched every token (outside review, 2026-11-14).
         # No timestamp tie-break: the lane must not pre-decide recency (v1.10 lesson).
         # v1.27: one CASE per concept group (surface OR root), so a root hit ranks like a surface hit.
         from anchor_guards import kw_order_by
-        group_clauses = ["(" + " OR ".join(["text LIKE ?"] * len(g)) + ")" for g in groups]
-        order_by = kw_order_by(group_clauses)
-        order_params = [f"%{v}%" for g in groups for v in g]
+        group_clauses = ["(" + " OR ".join([_LIKE] * len(g)) + ")" for g in groups]
+        order_by = kw_order_by(group_clauses, weights)
+        order_params = [_like_pat(v) for g in groups for v in g]
 
         with self._conn() as conn:
             # v1.26: FTS5 pre-filter — ask the token index for candidates first, then run the exact
@@ -635,7 +680,7 @@ class AnchorDB:
             found_ids = {r["memory_id"] for r in results}
 
             # Also search in annotations
-            ann_like = " OR ".join(["a.text LIKE ?"] * len(keywords))
+            ann_like = " OR ".join(["a.text LIKE ? ESCAPE '\\'"] * len(keywords))
             ann_rows = conn.execute(
                 f"SELECT DISTINCT a.memory_id FROM annotations a "
                 f"WHERE ({ann_like}) LIMIT ?",

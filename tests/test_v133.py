@@ -92,7 +92,7 @@ class Telegram(unittest.TestCase):
             import time; time.sleep(1.1); co.write_reply(d, 1, "It rose. Barely. Proud anyway.")
             self.assertEqual(tg.announce_drafts(d, api), 1)                                   # rewritten → shown again
             smtp = FakeSMTP()
-            sender = lambda db, i: co.send(db, i, smtp_factory=lambda: smtp)
+            sender = lambda db, i, **k: co.send(db, i, smtp_factory=lambda: smtp, **k)
             br = tg.Bridge(d, api, mail_send=sender)
             stranger = {"callback_query": {"id": "c0", "data": f"mail:send:{did}", "from": {"id": 999}, "message": {"chat": {"id": 999}, "message_id": 5}}}
             self.assertIn("ignored", br.on_update(stranger)); self.assertEqual(smtp.sent, [])

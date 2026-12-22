@@ -430,7 +430,15 @@ def outbox(db_path: str) -> list:
     return _rows(db_path, "direction='out' AND status='draft' ORDER BY id")
 
 
-def send(db_path: str, draft_id: int, smtp_factory=None, now: datetime = None) -> dict:
+def version_of(at: str, body: str) -> str:
+    """v1.34: 8 hex chars naming one version of a draft (write time + body)."""
+    import hashlib
+    return hashlib.sha1(f"{at}|{body or ''}".encode("utf-8")).hexdigest()[:8]
+
+
+def send(db_path: str, draft_id: int, smtp_factory=None, now: datetime = None, expect_version: str = None) -> dict:
+    """``expect_version`` (v1.34): when given, the draft is sent only if the version computed from the
+    body read HERE matches — so a button can never send a body the person was not shown."""
     cfg = config()
     if not cfg:
         return {"error": "mail is not configured (ANCHOR_MAIL_ADDRESS / ANCHOR_MAIL_PASSWORD)"}
@@ -438,7 +446,10 @@ def send(db_path: str, draft_id: int, smtp_factory=None, now: datetime = None) -
     if not rows or rows[0]["status"] != "draft":
         return {"error": f"{draft_id} is not a waiting draft" + (f" (status: {rows[0]['status']})" if rows else "")}
     dr = rows[0]
-    body = _read_body(dr["body_path"]).strip()
+    raw = _read_body(dr["body_path"])
+    if expect_version is not None and version_of(dr["at"], raw) != expect_version:
+        return {"error": "the draft changed after the message you pressed — send it from the newest message"}
+    body = raw.strip()
     if not body:
         return {"error": "the draft file is empty"}
     orig = (_rows(db_path, "id=?", (dr["reply_to"],)) or [{}])[0]

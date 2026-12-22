@@ -93,13 +93,16 @@ def is_quiet(now: datetime, quiet) -> bool:
 
 
 def slots_due(now: datetime, times: list, state: dict, key: str = "fired") -> list:
-    """Scheduled times that have passed today and were not fired yet (within a 20-minute window)."""
+    """Scheduled times that have passed today and were not fired yet (within a 20-minute window).
+    v1.34: a slot whose turn failed stays due for the rest of its day (``<key>_retry``), so the
+    15-minute hold after a failure cannot push it out of its window."""
     done = state.get(key, {})
-    out = []
+    today = now.strftime('%Y-%m-%d')
+    out = [s_ for s_ in state.get(f"{key}_retry", {}) if s_.startswith(today) and s_ not in done]
     for h, m in times:
         slot = f"{now.strftime('%Y-%m-%d')} {h:02d}:{m:02d}"
         t = now.replace(hour=h, minute=m, second=0, microsecond=0)
-        if t <= now <= t + timedelta(minutes=20) and slot not in done:
+        if t <= now <= t + timedelta(minutes=20) and slot not in done and slot not in out:
             out.append(slot)
     return out
 
@@ -307,7 +310,8 @@ class Presence:
             return {"dry": True, "system": system, "user": user, "tools": [t["name"] for t in tools]}
         try:
             res = anchor_agent.run_turn(self.upstream, system, user, tools, self._exec, max_turns=self.max_turns,
-                                        stop_tools=(anchor_room.LEAVE_TOOL["name"],) if kind == "room" else ())
+                                        stop_tools=(anchor_room.LEAVE_TOOL["name"],) if kind == "room" else (),
+                                        wrap_up=kind != "room")   # v1.34: a room line is speech, not a recap
         except Exception as e:
             log_line(self.db_path, {"kind": kind, "error": f"{type(e).__name__}: {e}"})
             raise
@@ -363,13 +367,17 @@ def _hold_beats(db_path: str) -> None:
     save_state(db_path, st)
 
 
-def _guarded(p: "Presence", kind: str, now: datetime, alarm: dict = None) -> dict:
+def _guarded(p: "Presence", kind: str, now: datetime, alarm: dict = None, slot: str = None, key: str = None) -> dict:
     try:
         return p.beat(kind, now, alarm=alarm)
     except anchor_agent.NoUpstream:
         raise
     except Exception:
         _hold_beats(p.db_path)
+        if slot and key:   # keep the slot due after the hold (see slots_due)
+            st = load_state(p.db_path)
+            st.setdefault(f"{key}_retry", {})[slot] = True
+            save_state(p.db_path, st)
         raise
 
 
@@ -448,8 +456,9 @@ def run_loop(p: Presence, times: list, every_min: int, quiet, journal_at, poll_s
                 if times:
                     for slot in slots_due(now, times, st):
                         print(f"[presence] heartbeat (slot {slot})", flush=True)
-                        _guarded(p, "heartbeat", now)
-                        st = load_state(p.db_path); st.setdefault("fired", {})[slot] = True; save_state(p.db_path, st)
+                        _guarded(p, "heartbeat", now, slot=slot, key="fired")
+                        st = load_state(p.db_path); st.setdefault("fired", {})[slot] = True
+                        st.get("fired_retry", {}).pop(slot, None); save_state(p.db_path, st)
                 elif every_min:
                     last = st.get("last_heartbeat_at")
                     if not last or (now - datetime.fromisoformat(last)) >= timedelta(minutes=every_min):
@@ -458,8 +467,9 @@ def run_loop(p: Presence, times: list, every_min: int, quiet, journal_at, poll_s
                 if journal_at:
                     for slot in slots_due(now, [journal_at], st, key="journal_fired"):
                         print(f"[presence] journal (slot {slot})", flush=True)
-                        _guarded(p, "journal", now)
-                        st = load_state(p.db_path); st.setdefault("journal_fired", {})[slot] = True; save_state(p.db_path, st)
+                        _guarded(p, "journal", now, slot=slot, key="journal_fired")
+                        st = load_state(p.db_path); st.setdefault("journal_fired", {})[slot] = True
+                        st.get("journal_fired_retry", {}).pop(slot, None); save_state(p.db_path, st)
                 if not room_due(p, datetime.now(), load_state(p.db_path)):
                     print("[presence] room", flush=True)
                     try:

@@ -127,6 +127,8 @@ def run_turn(upstream: Upstream, system: str, user: str, tools: list, tool_exec,
                 msg = resp["choices"][0]["message"]
             except Exception:
                 raise UpstreamError(f"unexpected upstream reply: {str(resp)[:300]}")
+            if not isinstance(msg, dict):   # e.g. "message": null — still inside the partial-result boundary
+                raise UpstreamError(f"unexpected upstream reply: {str(resp)[:300]}")
         except NoUpstream:
             raise
         except Exception as e:
@@ -174,8 +176,13 @@ def run_turn(upstream: Upstream, system: str, user: str, tools: list, tool_exec,
             if wrap_up:
                 messages.append({"role": "user", "content": WRAP_UP_NOTE})
                 try:
-                    resp = upstream.chat(messages, oai_tools or None, temperature, tool_choice="none")
+                    try:
+                        resp = upstream.chat(messages, oai_tools or None, temperature, tool_choice="none")
+                    except TypeError:   # a custom Upstream written before v1.34 (no tool_choice): send no tools
+                        resp = upstream.chat(messages, None, temperature)
                     msg = resp["choices"][0]["message"]
+                    if not isinstance(msg, dict):
+                        raise UpstreamError(f"unexpected upstream reply: {str(resp)[:300]}")
                     content = msg.get("content")
                     if isinstance(content, list):
                         content = "".join(p.get("text", "") for p in content if isinstance(p, dict))

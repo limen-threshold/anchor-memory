@@ -214,7 +214,7 @@ class AnchorMemory:
         #                         common word scores proportionally weaker
         #   keyword_adjacent_bonus  per pair of query words found side by side in the text (max 2)
         self.keyword_common_ratio = 0.4
-        self.keyword_span = 0.55   # LongMemEval-S R@5-all: 0.45→436, 0.55→434, 0.65→436 (bare embedder 433); a 5.4k CJK store needs ≥0.55
+        self.keyword_span = 0.55   # LongMemEval-S R@5-all 436/500 (bare embedder 433); flat on English across 0.45–0.65; a 5.4k CJK store needs ≥0.55
         self.keyword_rarity_ref = 3.0
         self.keyword_adjacent_bonus = 0.05
         # v1.34 — citation boost = min(usage_count · step, cap). Every automatic recall cites what
@@ -862,18 +862,25 @@ class AnchorMemory:
         total, dfs = self.db.keyword_df(groups, tag=tag)
         if total <= 0:
             return []
-        kept = [(g, df) for g, df in zip(groups, dfs) if df > 0]
-        if not kept:
-            return []
-        uncommon = [(g, df) for g, df in kept if df <= self.keyword_common_ratio * total]
-        if uncommon:
-            kept = uncommon
-        rar = [math.log((total + 1) / (df + 1)) for _, df in kept]
+        common = [g for g, df in zip(groups, dfs) if df > self.keyword_common_ratio * total]
+        rest = [(g, df) for g, df in zip(groups, dfs) if df <= self.keyword_common_ratio * total]
+        if not rest:                      # every word is common: score on all of them
+            rest, common = list(zip(groups, dfs)), []
+        # Words the store doesn't contain at all stay in the denominator (rarity ln(N+1)): a query
+        # whose distinctive words are missing must not let its one remaining name pass as a full
+        # match (v1.34 review: "Mira dentist invoice" otherwise returned every row naming Mira).
+        rar = [math.log((total + 1) / (df + 1)) for _, df in rest]
         rar_all = sum(rar) or 1e-9
-        kgroups = [g for g, _ in kept]
+        kgroups = [g for g, _ in rest]
+        present = [(g, r) for (g, df), r in zip(rest, rar) if df > 0]
+        if not present:
+            return []
         need = 1 if len(kgroups) == 1 else 2
-        pool = self.db.keyword_search(" ".join(g[0] for g in kgroups),
-                                      limit=max(n_results * 8, 300), tag=tag)
+        # A word in <=10 % of rows counts in full; scaled for small stores, where ln(N/df) is small
+        # for every word and a fixed reference would make every literal match weak.
+        ref = max(1e-9, min(self.keyword_rarity_ref, math.log((total + 1) / (0.1 * total + 1))))
+        pool = self.db.keyword_search("", limit=max(n_results * 8, 300), tag=tag,
+                                      groups=[g for g, _ in present], weights=[r for _, r in present])
         out = []
         for r in pool:
             text = (r.get("text") or "").lower()
@@ -884,13 +891,14 @@ class AnchorMemory:
             rar_hit = sum(x for x, h in zip(rar, hit) if h)
             if matched < need and max(x for x, h in zip(rar, hit) if h) < 5.0:
                 continue
-            strength = (rar_hit / rar_all) * min(1.0, rar_hit / self.keyword_rarity_ref)
+            strength = (rar_hit / rar_all) * min(1.0, rar_hit / ref)
             adj = 0
             for a, b, ha, hb in zip(kgroups, kgroups[1:], hit, hit[1:]):
                 if ha and hb:
                     sa, sb = a[0].lower(), b[0].lower()
                     if (sa + sb) in text or (sa + " " + sb) in text:
                         adj += 1
+            tie = 0.01 * sum(1 for g in common if any(v.lower() in text for v in g))   # dropped common words: order only
             out.append({
                 "memory_id": r["memory_id"],
                 "timestamp": r.get("timestamp", ""),
@@ -898,20 +906,20 @@ class AnchorMemory:
                 "entity": None,
                 "snippet": r.get("text", ""),
                 "score": (self.keyword_score_base - self.keyword_span * strength
-                          - self.keyword_adjacent_bonus * min(adj, 2)),
+                          - self.keyword_adjacent_bonus * min(adj, 2) - min(tie, 0.02)),
                 "_debug_raw_distance": None,
                 "_debug_source": "keyword",
                 "_debug_keyword_matches": matched,
             })
-        out.sort(key=lambda m: m["score"])
-        out = out[:n_results * 3]
-        # Same boosts as the vector lane (v1.34), in one query.
+        # Same boosts as the vector lane (v1.34), in one query — applied before the cut, so the
+        # rows kept are the best after boosts, not before.
         stats = self.db.stats_for([m["memory_id"] for m in out])
         for m in out:
             c_b, e_b, r_b = self._boosts(stats.get(m["memory_id"], (0, 0.5)), m["timestamp"])
             m["score"] -= c_b + e_b + r_b
             m["_debug_citation_boost"], m["_debug_emotion_boost"], m["_debug_recency_boost"] = c_b, e_b, r_b
         out.sort(key=lambda m: m["score"])
+        out = out[:n_results * 3]
         # entity lives in the vector store's metadata (no SQLite column); fetch it
         # for the kept rows so the (day, entity) cap can see keyword hits too.
         try:

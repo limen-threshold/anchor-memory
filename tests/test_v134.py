@@ -206,5 +206,94 @@ class PresenceAndJournal(unittest.TestCase):
             self.assertFalse(aj.written({"result": "Nothing written: content was empty."}))
 
 
+class ReviewFixes(unittest.TestCase):
+    """Findings from the two pre-release reviews (Opus 5.5 sub-agent, gpt-6-astra), 2026-12-22."""
+
+    def test_missing_words_do_not_let_a_name_pass_as_full_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = _mem(d)
+            for i in range(30):
+                m.store(f"m{i}", f"Mira mentioned item {i}", timestamp="2026-12-01T10:00:00")
+            for i in range(30):
+                m.store(f"x{i}", f"unrelated note {i}", timestamp="2026-12-02T10:00:00")
+            self.assertEqual(m._keyword_fallback("Mira dentist invoice", n_results=5), [])
+
+    def test_like_wildcards_are_literal(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = AnchorDB(os.path.join(d, "m.db"))
+            db.insert("a", "rotate the api_key today")
+            for i in range(5):
+                db.insert(f"b{i}", f"the api-key and apiXkey {i}")
+            self.assertEqual(db.keyword_df([["api_key"]]), (6, [1]))
+            self.assertEqual(db.keyword_df([["50%"]])[1], [0])
+            self.assertEqual(db.keyword_df([[]])[1], [0])                 # empty group: no SQL error
+
+    def test_df_cache_follows_store_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = AnchorDB(os.path.join(d, "m.db"))
+            db.insert("a", "风车红黄")
+            self.assertEqual(db.keyword_df([["风车"]]), (1, [1]))
+            db.insert("b", "风车又改了")
+            self.assertEqual(db.keyword_df([["风车"]]), (2, [2]))
+
+    def test_malformed_reply_after_a_tool_keeps_the_partial_result(self):
+        n = {"i": 0}
+
+        def tr(p):
+            n["i"] += 1
+            if n["i"] == 1:
+                return _resp("Sent it.", _call("send_telegram"))
+            return {"choices": [{"message": None}]}
+        res = ag.run_turn(ag.Upstream(transport=tr, model="f"), "", "u", [{"name": "send_telegram"}], lambda a, b: "ok")
+        self.assertEqual(res["stopped"], "error")
+        self.assertEqual([t["tool"] for t in res["trace"]], ["send_telegram"])
+
+    def test_old_style_upstream_without_tool_choice_still_wraps_up(self):
+        class OldUpstream:
+            def __init__(self):
+                self.n = 0
+
+            def ready(self):
+                return True
+
+            def chat(self, messages, tools=None, temperature=None):
+                self.n += 1
+                if tools:
+                    return _resp("", _call("read_newspaper", self.n))
+                return _resp("Wrote it down.")
+        res = ag.run_turn(OldUpstream(), "", "u", [{"name": "read_newspaper"}], lambda a, b: "x", max_turns=2)
+        self.assertTrue(res["wrapped_up"])
+        self.assertIn("Wrote it down", res["text"])
+
+    def test_room_turns_do_not_get_the_wrap_up_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            sent = []
+
+            def tr(p):
+                sent.append(p)
+                return _resp("", _call("read_newspaper", len(sent)))
+            p = ap.Presence(d, os.path.join(d, "pinned"), ag.Upstream(transport=tr, model="f"), [], lambda a, b: {}, max_turns=2)
+            p.beat("room", datetime(2026, 12, 22, 15, 0))
+            self.assertTrue(all(x.get("tool_choice") != "none" for x in sent))
+
+    def test_failed_slot_stays_due_after_the_hold(self):
+        st = {"fired_retry": {"2026-12-22 09:00": True}}
+        late = datetime(2026, 12, 22, 9, 40)                                # past the 20-minute window
+        self.assertEqual(ap.slots_due(late, [(9, 0)], st), ["2026-12-22 09:00"])
+        st["fired"] = {"2026-12-22 09:00": True}
+        self.assertEqual(ap.slots_due(late, [(9, 0)], st), [])
+        self.assertEqual(ap.slots_due(datetime(2026, 12, 23, 9, 40), [(9, 0)], {"fired_retry": {"2026-12-22 09:00": True}}), [])
+
+    def test_two_overwrites_in_one_second_keep_both_archives(self):
+        with tempfile.TemporaryDirectory() as d:
+            aj.write(d, "v1", "2026-12-22")
+            aj.write(d, "v2", "2026-12-22", mode="overwrite")
+            aj.write(d, "v3", "2026-12-22", mode="overwrite")
+            arch = os.path.join(aj.journal_dir(d), "_archive")
+            bodies = sorted(open(os.path.join(arch, f), encoding="utf-8").read() for f in os.listdir(arch))
+            self.assertEqual(len(bodies), 2)
+            self.assertIn("v1", bodies[0]); self.assertIn("v2", bodies[1])
+
+
 if __name__ == "__main__":
     unittest.main()

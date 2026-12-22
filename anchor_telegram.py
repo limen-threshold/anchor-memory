@@ -230,13 +230,11 @@ def handle(db_path: str, name: str, args: dict) -> dict:
 def draft_version(db_path: str, draft_id: int) -> str:
     """v1.34: 8 hex chars naming one version of a draft (its write time + body). The Send button carries
     it, so a button under an older version cannot send a newer one the person has not read."""
-    import hashlib
     import anchor_courier
     rows = anchor_courier._rows(db_path, "id=? AND direction='out'", (draft_id,))
     if not rows:
         return ""
-    body = anchor_courier._read_body(rows[0]["body_path"]) or ""
-    return hashlib.sha1(f"{rows[0]['at']}|{body}".encode("utf-8")).hexdigest()[:8]
+    return anchor_courier.version_of(rows[0]["at"], anchor_courier._read_body(rows[0]["body_path"]))
 
 
 def _keyboard(draft_id: int, version: str = "") -> dict:
@@ -254,14 +252,15 @@ def announce_drafts(db_path: str, call=api) -> int:
     seen = st.get("drafts_announced", {})
     n = 0
     for d in anchor_courier.outbox(db_path):
-        key = f"{d['id']}@{d['at']}"
+        raw = anchor_courier._read_body(d["body_path"])      # v1.34: one read — shown body and button version agree
+        version = anchor_courier.version_of(d["at"], raw)
+        key = f"{d['id']}@{version}"                         # content version, not write time (same-second rewrites)
         if seen.get(str(d["id"])) == key:
             continue
-        body = anchor_courier._read_body(d["body_path"]).strip()
+        body = raw.strip()
         text = (f"{MACHINE}A reply is waiting for you.\nTo: {d['name'] or d['address']} <{d['address']}>\nSubject: {d['subject']}\n"
                 f"Draft {d['id']}, written {d['at'][:16].replace('T', ' ')}\n\n{body}")
-        if send(db_path, text, via="machine", call=call,
-                reply_markup=_keyboard(d["id"], draft_version(db_path, d["id"])))["delivered"]:
+        if send(db_path, text, via="machine", call=call, reply_markup=_keyboard(d["id"], version))["delivered"]:
             seen[str(d["id"])] = key
             n += 1
     if n:
@@ -279,13 +278,17 @@ def on_callback(db_path: str, cq: dict, call=api, mail_send=None) -> str:
     m = re.fullmatch(r"mail:(send|discard):(\d+)(?::([0-9a-f]{8}))?", cq.get("data") or "")
     if not m:
         result = "unknown button"
-    elif m.group(1) == "send" and m.group(3) != draft_version(db_path, int(m.group(2))):
-        # v1.34: the draft was rewritten after this message (or the button predates versions).
-        # The newer version is announced as its own message; only its button can send it.
-        result = "not sent: this draft changed after the message you pressed — send it from the newest message"
+    elif m.group(1) == "send" and not m.group(3):
+        # v1.34: a button from before versions. Forget that this draft was announced, so the next
+        # announce sends it again with a versioned button (and a working Discard).
+        st = _state(db_path)
+        st.get("drafts_announced", {}).pop(m.group(2), None)
+        _save_state(db_path, st)
+        result = "not sent: this button is from an older version — the draft will be sent to you again with new buttons"
     elif m.group(1) == "send":
         try:
-            r = (mail_send or anchor_courier.send)(db_path, int(m.group(2)))
+            # the version is checked inside send(), against the body it actually sends
+            r = (mail_send or anchor_courier.send)(db_path, int(m.group(2)), expect_version=m.group(3))
             result = f"sent to {r['to']}" if r.get("status") == "sent" else f"not sent: {r.get('error')}"
         except Exception as e:
             result = f"not sent: {type(e).__name__}: {str(e)[:150]}"

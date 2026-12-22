@@ -51,13 +51,15 @@ def local_to_utc_naive(dt: datetime) -> datetime:
     return dt.astimezone().astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def kw_order_by(clauses: list) -> str:
-    """``ORDER BY`` fragment ranking rows by how many of the given LIKE clauses they satisfy.
+def kw_order_by(clauses: list, weights: list = None) -> str:
+    """``ORDER BY`` fragment ranking rows by how many of the given LIKE clauses they satisfy
+    (v1.34: or by the sum of per-clause ``weights``, e.g. word rarity).
     The caller repeats the clause parameters once more, in the same order. No timestamp
     tie-break on purpose: the lane must not pre-decide recency (v1.10 lesson)."""
     if not clauses:
         return ""
-    hits = " + ".join(f"(CASE WHEN {c} THEN 1 ELSE 0 END)" for c in clauses)
+    ws = [float(w) for w in weights] if weights and len(weights) == len(clauses) else [1] * len(clauses)
+    hits = " + ".join(f"(CASE WHEN {c} THEN {w!r} ELSE 0 END)" for c, w in zip(clauses, ws))
     return f" ORDER BY ({hits}) DESC"
 
 

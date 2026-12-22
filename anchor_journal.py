@@ -58,7 +58,16 @@ def write(db_path: str, content: str, date: str = None, mode: str = "append") ->
             import shutil
             arch = os.path.join(journal_dir(db_path), "_archive")
             os.makedirs(arch, exist_ok=True)
-            shutil.copy2(path, os.path.join(arch, f"{d}.{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"))
+            stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+            for n in range(100):   # never overwrite an earlier archive, even within one microsecond
+                dest = os.path.join(arch, f"{d}.{stamp}{'' if n == 0 else f'-{n}'}.md")
+                try:
+                    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except FileExistsError:
+                    continue
+                os.close(fd)
+                shutil.copy2(path, dest)
+                break
         body = f"# {d}\n\n{content}\n"
         with open(path, "w", encoding="utf-8") as f:
             f.write(body)
