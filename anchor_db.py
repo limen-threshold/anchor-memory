@@ -794,6 +794,11 @@ class AnchorDB:
                         out[r["memory_id"]] = r["context"]
         return out
 
+    def row_count(self) -> int:
+        """v1.35: number of memories in SQLite."""
+        with self._conn() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] or 0)
+
     def get_citation_count(self, memory_id: str) -> int:
         with self._conn() as conn:
             row = conn.execute(
@@ -921,6 +926,29 @@ class AnchorDB:
                 ORDER BY weight DESC LIMIT ?
             """, (memory_id, min_weight, limit)).fetchall()
         return [dict(r) for r in rows]
+
+    def neighbors_many(self, memory_ids: list, min_weight: float = 0.5, limit: int = 5) -> dict:
+        """v1.35: get_neighbors for several ids over one connection: {memory_id: [{memory_id, weight}, …]}."""
+        out = {}
+        with self._conn() as conn:
+            for mid in dict.fromkeys(memory_ids or []):
+                out[mid] = [dict(r) for r in conn.execute(
+                    "SELECT target_id as memory_id, weight FROM edges WHERE source_id = ? AND weight >= ? "
+                    "ORDER BY weight DESC LIMIT ?", (mid, min_weight, limit)).fetchall()]
+        return out
+
+    def get_many(self, memory_ids: list) -> dict:
+        """v1.35: {memory_id: row dict} in one query (missing ids are absent)."""
+        ids = [m for m in dict.fromkeys(memory_ids or []) if m]
+        out = {}
+        if not ids:
+            return out
+        with self._conn() as conn:
+            for i in range(0, len(ids), 400):
+                chunk = ids[i:i + 400]
+                for r in conn.execute(f"SELECT * FROM memories WHERE memory_id IN ({','.join('?' * len(chunk))})", chunk):
+                    out[r["memory_id"]] = dict(r)
+        return out
 
     def get_edge_weight(self, source_id: str, target_id: str):
         with self._conn() as conn:

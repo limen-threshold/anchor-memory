@@ -53,6 +53,7 @@ PRESENCE_TOOLS = (
     "memo_jot", "memo_edit", "read_memo", "keep_quote", "log_failure", "list_failures",   # v1.31 (served by the MCP handler)
     "list_letters", "read_letter", "write_reply", "set_letter_aside",   # v1.32 (present only when a mailbox is configured)
     "send_telegram",   # v1.33 (present only when a bot is configured)
+    "read_link",   # v1.35: open the newspaper's links (web page or PDF), paged
 )
 
 

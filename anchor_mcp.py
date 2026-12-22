@@ -40,6 +40,8 @@ import anchor_newspaper
 import anchor_notebook
 import anchor_courier
 import anchor_telegram
+import anchor_readlink
+import anchor_corrections
 import anchor_invite
 
 
@@ -115,7 +117,7 @@ def create_server(db_path: str = "./anchor_data", pinned_dir: str = None):
                     },
                     "tag": {
                         "type": "string",
-                        "description": "Category: relationship, identity, emotion, learning, history, project, practical, research, or any custom tag.",
+                        "description": "Category: relationship, identity, emotion, learning, history, project, practical, research, or any custom tag. Use \"correction\" when storing a correction of something said earlier: the memories stored shortly before it will carry a note pointing at it when recalled (nothing is edited).",
                         "default": "general"
                     },
                     "tier": {
@@ -457,6 +459,8 @@ def create_server(db_path: str = "./anchor_data", pinned_dir: str = None):
         *anchor_notebook.TOOL_DEFS,   # v1.31: memo_jot / memo_edit / read_memo, keep_quote, log_failure / list_failures
         *(anchor_courier.TOOL_DEFS if anchor_courier.enabled() else []),   # v1.32: only when a mailbox is configured
         *([anchor_telegram.TOOL_DEF] if anchor_telegram.enabled() else []),   # v1.33: only when a bot and a chat id are configured
+        anchor_readlink.TOOL_DEF,   # v1.35: open a web page / PDF and read it in pages
+        *(anchor_corrections.TOOL_DEFS if anchor_corrections.enabled() else []),   # v1.35: drop a correction note that does not belong
         {
             "name": "write_session_state",
             "description": "Write your session_state.md — your own rolling state that carries across windows (what's ongoing, decisions made, current threads, mood). This is the ONLY correct way to update it: the current version is archived automatically before the new one is written, and a continuity header is added so future windows read it as their own state, not a message from someone else. Write the COMPLETE current state (not a diff), in first person. Update it when things change materially and when a conversation wraps up.",
@@ -830,6 +834,12 @@ def create_server(db_path: str = "./anchor_data", pinned_dir: str = None):
 
             elif name in anchor_newspaper.TOOL_NAMES:   # v1.30: the newspaper basket and the interest file
                 return anchor_newspaper.handle(db_path, name, args)
+
+            elif name in anchor_corrections.TOOL_NAMES:   # v1.35: correction notes (side table; never edits a memory)
+                return anchor_corrections.handle(mem.db, name, args)
+
+            elif name in anchor_readlink.TOOL_NAMES:   # v1.35: read a link (web page or PDF), paged
+                return anchor_readlink.handle(db_path, name, args)
 
             elif name in anchor_telegram.TOOL_NAMES:   # v1.33: one-way mouth; the receipt says delivered or NOT delivered
                 return anchor_telegram.handle(db_path, name, args)

@@ -401,11 +401,58 @@ def cmd_ui(conn, args, data_dir):
         print("\nstopped")
 
 
+def cmd_reembed(conn, args, data_dir):
+    """v1.35: build the vector collection for the configured embedder (ANCHOR_EMBEDDING_MODEL or --model)
+    from the SQLite rows. Metadata (timestamp, tag, source, entity) is copied from the default collection
+    when it has the row. Nothing else changes; the old collection stays, so switching back is instant."""
+    import chromadb
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import anchor_memory
+    from sentence_transformers import SentenceTransformer
+    model = args.model or os.getenv("ANCHOR_EMBEDDING_MODEL", "").strip() or anchor_memory.DEFAULT_EMBEDDING_MODEL
+    name = anchor_memory.collection_name_for(model)
+    client = chromadb.PersistentClient(path=os.path.join(data_dir, "chroma"))
+    target = client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
+    try:
+        source = client.get_collection("memories") if name != "memories" else None
+    except Exception:
+        source = None
+    rows = conn.execute("SELECT memory_id, text, timestamp, tag FROM memories").fetchall()
+    have = set(target.get(include=[]).get("ids") or [])
+    todo = [r for r in rows if r["memory_id"] not in have]
+    print(f"model {model} → collection {name}: {len(rows)} memories, {len(have)} already there, {len(todo)} to embed")
+    if not todo:
+        return
+    if not args.yes:
+        print("dry run — add --yes to embed")
+        return
+    emb = SentenceTransformer(model)
+    for i in range(0, len(todo), 64):
+        chunk = todo[i:i + 64]
+        ids = [r["memory_id"] for r in chunk]
+        old = {}
+        if source is not None:
+            got = source.get(ids=ids, include=["metadatas"])
+            old = {k: (m or {}) for k, m in zip(got.get("ids") or [], got.get("metadatas") or [])}
+        metas = []
+        for r in chunk:
+            m = dict(old.get(r["memory_id"]) or {})
+            m.setdefault("memory_id", r["memory_id"])
+            m.setdefault("timestamp", r["timestamp"] or "")
+            m.setdefault("tag", r["tag"] or "general")
+            metas.append(m)
+        vecs = emb.encode([r["text"] or "" for r in chunk]).tolist()
+        target.upsert(ids=ids, embeddings=vecs, documents=[r["text"] or "" for r in chunk], metadatas=metas)
+        print(f"  {min(i + 64, len(todo))}/{len(todo)}", flush=True)
+    print(f"done. Start Anchor with ANCHOR_EMBEDDING_MODEL={model} to use it.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("data_dir")
-    p.add_argument("command", choices=["count", "list", "delete", "demote", "backup", "ui", "injection"])
+    p.add_argument("command", choices=["count", "list", "delete", "demote", "backup", "ui", "injection", "reembed"])
+    p.add_argument("--model", help="reembed: embedder to build the collection for (default ANCHOR_EMBEDDING_MODEL)")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--tier", choices=["core", "long", "short"])
     p.add_argument("--source")
@@ -431,7 +478,7 @@ def main():
     conn = _connect(data_dir)
     {"count": cmd_count, "list": cmd_list, "delete": cmd_delete,
      "demote": cmd_demote, "backup": cmd_backup,
-     "ui": cmd_ui}[args.command](conn, args, data_dir)
+     "ui": cmd_ui, "reembed": cmd_reembed}[args.command](conn, args, data_dir)
 
 
 if __name__ == "__main__":

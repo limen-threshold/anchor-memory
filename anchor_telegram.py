@@ -337,6 +337,7 @@ class Bridge:
     def __init__(self, db_path: str, call=api, post=None, mail_send=None):
         self.db_path, self.call, self.post, self.mail_send = db_path, call, post, mail_send
         self.pending, self.first_at, self.lock = [], 0.0, threading.Lock()
+        self.busy = False   # v1.35: a chat turn runs in its own thread; the poll loop keeps serving buttons
 
     def on_update(self, u: dict) -> str:
         cfg = config()
@@ -381,6 +382,25 @@ class Bridge:
     def _machine(self, text: str) -> None:
         send(self.db_path, MACHINE + text, via="machine", call=self.call)
 
+    def flush_background(self) -> str:
+        """v1.35: start the due turn in a worker thread and return at once, so Send/Discard buttons and
+        /status are answered while a slow model turn (up to 600 s) is running. Still one turn at a time:
+        lines that arrive meanwhile wait in the queue for the next turn."""
+        with self.lock:
+            if self.busy or not self.pending or time.time() - self.first_at < DEBOUNCE:
+                return ""
+            self.busy = True
+
+        def _run():
+            try:
+                res = self.flush(force=True)
+                if res:
+                    print(f"[telegram] turn: {res}", flush=True)
+            finally:
+                self.busy = False
+        threading.Thread(target=_run, daemon=True).start()
+        return "started"
+
     def flush(self, force: bool = False) -> str:
         """Answer the queued lines as one turn once DEBOUNCE seconds have passed since the first."""
         with self.lock:
@@ -422,8 +442,8 @@ def poll(db_path: str, call=api, once: bool = False) -> None:
                     print(f"[telegram] update {u['update_id']}: {br.on_update(u)}", flush=True)
                 except Exception as e:
                     print(f"[telegram] update failed: {type(e).__name__}: {e}", flush=True)
-            res = br.flush()
-            if res:
+            res = br.flush() if once else br.flush_background()
+            if res and once:
                 print(f"[telegram] turn: {res}", flush=True)
             if time.time() - last_announce > 30:
                 last_announce = time.time()

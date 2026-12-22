@@ -331,6 +331,9 @@ def build_recall_block(mem, llm, messages: list) -> str:
     for m in mems:
         body = cap_context(m.get("context") or m.get("snippet") or "")
         date = (m.get("timestamp", "") or "")[:10]
+        if m.get("correction_notes"):   # v1.35: placed before the body so capping can never cut it off
+            import anchor_corrections
+            body = anchor_corrections.render(m["correction_notes"]) + "\n" + body
         parts.append(f"[{m['memory_id']} | {m.get('tag', 'general')} | {date}]\n{body}")
     return ("<relevant_memories>\n"
             "(ordered by time, last = most recent. Dates are when each memory "
@@ -469,13 +472,16 @@ CURATOR_SYSTEM = (
     "{\"index\": \"searchable summary, 50-100 tokens, in the conversation's language — "
     "WHAT happened, WHO, when-context\", "
     "\"context\": \"short verbatim quote of the key lines\", "
-    "\"tag\": \"relationship|identity|emotion|learning|history|project|practical\", "
+    "\"tag\": \"relationship|identity|emotion|learning|history|project|practical|correction\", "
     "\"tier\": \"long|core|short\", \"emotion\": 0.0-1.0, "
     "\"timeline_event\": \"one very short event line\"}\n"
     "Do NOT store: pure smalltalk, assistant boilerplate, things obviously "
     "already known. Assistant guesses about the user's meaning or motive are not "
     "user testimony; never turn them into confirmed user facts without the user's "
     "explicit evidence or confirmation. "
+    "CORRECTIONS: when the user corrects something said earlier (by the assistant or by themselves), store the "
+    "corrected fact as its own entry with tag \"correction\", and put the correction in their own words in "
+    "\"context\". Do not edit or restate the old claim as true. "
     "UNKNOWN PEOPLE: when a name appears and this exchange does not say who that person is to the "
     "user (friend / daughter / colleague / ...), store the bare name — never invent the relationship. "
     "Valid JSON only, no markdown fences."

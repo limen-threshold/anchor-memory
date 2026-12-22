@@ -27,6 +27,7 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 from datetime import datetime
 import os
+import re
 import sys
 
 from anchor_db import AnchorDB
@@ -146,25 +147,52 @@ def parse_date_range(query: str, now: datetime = None):
     return ((start - off).isoformat(), (end - off).isoformat(), span)
 
 
+DEFAULT_EMBEDDING_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
+
+
+def collection_name_for(model: str) -> str:
+    """v1.35: the default model keeps the original collection name ("memories"); any other model gets
+    its own collection, so vectors from two models never share an index."""
+    if not model or model == DEFAULT_EMBEDDING_MODEL:
+        return "memories"
+    import hashlib
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", model).strip("_")[:40] or "model"
+    return f"memories__{slug}_{hashlib.sha1(model.encode('utf-8')).hexdigest()[:6]}"
+
+
 class AnchorMemory:
     """Graph-structured memory system with Hebbian learning."""
 
-    def __init__(self, db_path: str, embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2"):
+    def __init__(self, db_path: str, embedding_model: str = None):
         """Initialize memory system.
 
         Args:
             db_path: Directory for ChromaDB and SQLite storage.
-            embedding_model: SentenceTransformer model name.
+            embedding_model: SentenceTransformer model name. Default: ANCHOR_EMBEDDING_MODEL if set,
+                else paraphrase-multilingual-MiniLM-L12-v2 (v1.35). Each model gets its own vector
+                collection, so switching models never mixes vectors; build the new collection once
+                with ``python anchor_admin.py <data_dir> reembed``.
         """
+        embedding_model = embedding_model or os.getenv("ANCHOR_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
+        self.embedding_model = embedding_model
+        self._collection_name = collection_name_for(embedding_model)
         self._embedder = SentenceTransformer(embedding_model)
         self._client = chromadb.PersistentClient(path=os.path.join(db_path, "chroma"))
         self._collection = self._client.get_or_create_collection(
-            name="memories",
+            name=self._collection_name,
             metadata={"hnsw:space": "cosine"},
         )
         self.db_path = db_path   # the data directory (transcripts/, verify_ledger.jsonl live beside the DB; v1.20)
         self._db_path = os.path.join(db_path, "memories.db")
         self.db = AnchorDB(self._db_path)
+        if self._collection_name != "memories":   # v1.35: a fresh collection for a new embedder starts empty
+            try:
+                if self._collection.count() == 0 and self.db.row_count() > 0:
+                    print(f"[AnchorMemory] embedder {embedding_model}: its collection is empty — run "
+                          f"`python anchor_admin.py {db_path} reembed --yes` to build it (search finds nothing until then)",
+                          file=sys.stderr)
+            except Exception:
+                pass
         # Eager concept-based linking on store(). Default OFF in v1.7.1 after
         # over-connection issues (median degree 110, max 596 on a 1k-node graph).
         # Set True to opt-in. Requires concept_link.py and an Anthropic API key.
@@ -257,7 +285,7 @@ class AnchorMemory:
         if db_path:
             self._client = chromadb.PersistentClient(path=db_path)
             self._collection = self._client.get_or_create_collection(
-                name="memories",
+                name=getattr(self, "_collection_name", "memories"),
                 metadata={"hnsw:space": "cosine"},
             )
 
@@ -330,7 +358,8 @@ class AnchorMemory:
         # instead of becoming a second row that then competes with the first
         # at recall time. Re-storing the SAME id is an edit, not a duplicate —
         # it goes through the upsert path untouched.
-        survivor = self._near_dup_survivor(memory_id, text, embedding, entity=entity)
+        # v1.35: a correction is never folded into the memory it corrects (they are near-identical by construction)
+        survivor = None if tag == "correction" else self._near_dup_survivor(memory_id, text, embedding, entity=entity)
         if survivor:
             try:
                 self.db.cite(survivor)
@@ -408,7 +437,24 @@ class AnchorMemory:
             import threading
             threading.Thread(target=_link, daemon=True).start()
 
+        # v1.35: a correction is linked (side table only) to the memories stored shortly before it;
+        # they carry a note when recalled. See anchor_corrections.
+        if tag == "correction":
+            try:
+                import anchor_corrections
+                anchor_corrections.link_recent(self.db, memory_id, context or text, entity=entity,
+                                               entity_of=self._entities_for)
+            except Exception as e:
+                print(f"[AnchorMemory] correction link skipped: {e}", file=sys.stderr)
+
         return memory_id
+
+    def _entities_for(self, ids: list) -> dict:
+        try:
+            got = self._collection.get(ids=list(ids), include=["metadatas"])
+            return {i: (md or {}).get("entity") for i, md in zip(got.get("ids", []), got.get("metadatas", []))}
+        except Exception:
+            return {}
 
     def _merge_threshold(self, neighbour_meta: dict, entity: str, now: datetime = None) -> float:
         """Global near-dup gate, or the lower same-scene gate when the neighbour shares this entity
@@ -664,12 +710,15 @@ class AnchorMemory:
         if associate:
             extra = []
             _known = {x["memory_id"] for x in candidates}
-            for c in candidates[:n_results]:
-                neighbors = self.db.get_neighbors(c["memory_id"], min_weight=1.5, limit=2)
+            _top = candidates[:n_results]
+            _nbs = self.db.neighbors_many([c["memory_id"] for c in _top], min_weight=1.5, limit=2)   # v1.35: one connection
+            _rows = self.db.get_many([nb["memory_id"] for v in _nbs.values() for nb in v if nb["memory_id"] not in _known])
+            for c in _top:
+                neighbors = _nbs.get(c["memory_id"], [])
                 for nb in neighbors:
                     if nb["memory_id"] not in _known:
                         _known.add(nb["memory_id"])
-                        row = self.db.get(nb["memory_id"])
+                        row = _rows.get(nb["memory_id"])
                         if row:
                             extra.append({
                                 "memory_id": nb["memory_id"],
@@ -716,7 +765,14 @@ class AnchorMemory:
         if not no_cite and chosen:
             self.db.cite_batch([c["memory_id"] for c in chosen])   # v1.26: one UPDATE, not one per row
         _ctxs = self.db.contexts_for([c["memory_id"] for c in chosen]) if (include_context and chosen) else {}
+        try:   # v1.35: correction notes ride along (machine-relayed, not a verdict)
+            import anchor_corrections
+            _notes = anchor_corrections.notes_for(self.db, [c["memory_id"] for c in chosen])
+        except Exception:
+            _notes = {}
         for c in chosen:
+            if _notes.get(c["memory_id"]):
+                c["correction_notes"] = _notes[c["memory_id"]]
             if include_context:
                 ctx = _ctxs.get(c["memory_id"])
                 if ctx:
